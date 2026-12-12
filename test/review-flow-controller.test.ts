@@ -1343,9 +1343,9 @@ test('the counter counts the cards the decks are holding as steps of the run', a
     await start(shell);
     assert.equal(counterText(shell), '1/6 steps', 'three notes and three cards is six things to get through');
     assert.equal(
-        shell.strip()?.byClass('sf-strip-progress-count')[0].getAttribute('title'),
+        shell.strip()?.byClass('sf-strip-progress-count')[0].getAttribute('aria-description'),
         '3 notes · 3 cards',
-        'and the split is one hover away',
+        'and the split is available in the accessible description',
     );
     assert.equal(shell.flow.isOnCardsStep(), false, 'the run starts on its first note');
 
@@ -1463,7 +1463,7 @@ test('a count that arrives while the sitting is under way joins the run', async 
 
     assert.equal(counterText(shell), '2/6 steps', 'the cards are part of the sitting the run is walking');
     assert.equal(
-        shell.strip()?.byClass('sf-strip-progress-count')[0].getAttribute('title'),
+        shell.strip()?.byClass('sf-strip-progress-count')[0].getAttribute('aria-description'),
         '3 notes · 3 cards',
         'and the split counts the note that has been graded as part of it',
     );

@@ -1,8 +1,6 @@
 # Spaceforge: Advanced Spaced Repetition & AI-Powered Study Plugin for Obsidian
 
-**Spaceforge: Your ultimate Obsidian plugin for efficient knowledge management, memory retention, and exam preparation. Featuring advanced spaced repetition (FSRS & SM-2), AI-powered MCQ generation, and an integrated study Pomodoro timer.**
-
-Spaceforge transforms your Obsidian notes into a powerful learning and revision tool. It enhances your learning workflow by providing intelligent flashcards, automated multiple-choice question generation, and focused study sessions, all designed for optimal memory retention and active recall.
+Review notes and flashcards with FSRS or SM-2, practise with quizzes and an adaptive tutor, or use **[Focus Reading](#focus-reading)** to read silently or listen in the Study dock.
 
 ![Spaceforge](assets/spaceforge-banner.png)
 
@@ -31,6 +29,7 @@ https://github.com/user-attachments/assets/42cdccfe-6865-4942-bc6d-cd9e0376e071
     *   **Domain-aware**: the same engine adapts to medicine, law, mathematics, languages, music theory, practical skills and everything else, and you can correct its reading of the subject.
     *   **Optional web lookup** to verify mechanisms and current facts mid-session, with citations restricted to sources actually retrieved.
     *   Session results feed straight back into the spaced-repetition schedule, and a report can be written into your vault as study notes and cards.
+*   **[Focus Reading](#focus-reading)** lets you follow one word, phrase or sentence at a time. Switch between silent reading and narration while keeping your place.
 *   **Integrated Pomodoro Timer:**
     *   Boost productivity with a built-in Pomodoro timer.
     *   Customize work, short break, and long break durations.
@@ -113,6 +112,16 @@ How the intervals behave (nothing here is an estimate — the buttons preview wh
 Keyboard while a session is running: `1`-`4` grade (FSRS), `0`-`5` grade (SM-2), `n` skips the note, `p` postpones it a day, `u` undoes the last rating, `Esc` ends the session. While the caret is in the text the digits type normally; hold `Alt` to grade from there. The grade commands can also be bound to any keys you like in Obsidian's hotkey settings.
 
 Reviews are always docked: the note stays in view and the grades sit in a bar under it. (The older dialog that opened *over* the note is gone; a vault that still had it selected is moved to the bar the next time its settings load.)
+
+#### Focus Reading
+
+During a review, choose **Focus** next to **Listen**. The reader previews the current source. For example, open **Summary**, turn on the pearls filter and choose **Focus** to read just the pearls. You can also read a note, a selection, a mind map, a visual board or a tutor conversation.
+
+1. Choose **Read Silently** for offline reading at 100–500 words per minute, or press **Play** to use your configured voice. Use **Listen** or **Read Silently** to switch during playback. Spaceforge remembers your preference.
+2. Start in **Phrase**, try **Word** for individual words, or choose **Sentence** to see the surrounding text. **ORP** underlines a letter as a visual guide. The heading trail shows where you are in the note.
+3. While the reading area has keyboard focus, press **Space** to pause or resume. Use **←** and **→** while paused to step through units when timing is available. **Esc** returns to the underlying panel. Silent reading pauses on exit and narration continues in the player bar.
+
+Narration speed adjusts on your device from **0.5× to 5×** in 0.05× steps. **Timed** uses provider timestamps. **Estimated** uses the clip duration and punctuation, so individual words can be slightly ahead of or behind the voice. Changing speed or display mode reuses the audio.
 
 #### Reviewing Your Progress (Statistics)
 Run **"Spaceforge: Open statistics"**, or click the chart button beside the List | Calendar | Review toggle in the sidebar header. The page opens in a tab of its own (usable in a second pane or a popout window) and is a compact grid of charts, in the spirit of Anki's statistics screen:
@@ -241,12 +250,14 @@ Spaceforge → Study, and it stays on.
 Deck commands: **Import an Anki deck (.apkg file)**, **Study a deck**, **Study a deck in a new
 window**, **Export a deck as an Anki package**, **Find a deck on AnkiWeb**.
 
-Spaceforge adds these commands to the Obsidian command palette (22 in all). Every one is bindable
-under Settings → Hotkeys, search "Spaceforge"; **none ship with a default hotkey**, so nothing you
-have already bound can be taken over.
+The following commands are available in the Obsidian command palette. Bind them
+under **Settings → Hotkeys** by searching for “Spaceforge”.
 
 *   `Spaceforge: Next note` / `Spaceforge: Previous note`
 *   `Spaceforge: Start review session`
+*   `Spaceforge: Toggle focus reading in the Study dock`
+*   `Spaceforge: Read selection silently in the Study dock`
+*   `Spaceforge: Increase reading speed` / `Spaceforge: Decrease reading speed`
 *   `Spaceforge: Open statistics`
 *   `Spaceforge: Review this note` / `Spaceforge: Study this note`
 *   `Spaceforge: Chart this note` / `Spaceforge: Chart scheduled notes`
@@ -279,7 +290,10 @@ provider you selected for a feature):
 | Ollama or another local server you point the plugin at (`localhost`) | Same as above, but nothing leaves your machine | Only when you press the buttons above |
 | Tavily, Brave or SearXNG | Web lookups the tutor may make when a session allows them (off by default) | Only during a study session that has web lookup enabled |
 | The agent CLI you select, if you use **Local agent CLI** as the provider (the CLI then contacts whichever service it is signed in to, under its own account) | Same tasks, run through a CLI on your machine | Only while a task runs |
+| Your chosen text-to-speech provider or compatible server | Voice discovery, voice checks and narration | When you request voices, test a voice, play audio or export a track |
 | AnkiWeb (`ankiweb.net`) | Searching shared decks, reading a deck's page, and fetching a deck you ask to import | Only while the AnkiWeb search window is open, or when you press **Import** on a deck in it |
+
+**Reading privacy and costs.** Opening Focus and reading silently work offline. Narration sends uncached text to your chosen speech provider, including upcoming sections prefetched during playback. Audio can be cached locally or in the vault. ElevenLabs alignment and Amazon Polly speech marks are optional and off by default. Polly charges separately for marks on each new section, including prefetched sections.
 
 **Access outside your vault.** The optional **Local agent CLI** provider runs a program that is
 already installed and signed in on your computer (for example `claude`, `codex`, `copilot`,
@@ -307,10 +321,7 @@ That is the whole of it: no other file outside your vault is read or written, an
 no credentials of its own — whatever you type into the settings is saved in your vault's own plugin
 data file, and nothing is copied anywhere else.
 
-**Accounts.** Everything except the AI features works with no account and no network connection:
-spaced repetition, the review bar, the Pomodoro timer and calendar events are entirely local. The AI
-features need either an API key for a provider of your choice, or an agent CLI that you have already
-signed in to.
+**Accounts.** Scheduling, silent reading, the Pomodoro timer and calendar events work offline. Remote AI and speech services may require an account or API key.
 
 **Telemetry and ads.** None. The plugin has no analytics, no crash reporting, no ads, and no
 self-updating mechanism.
@@ -319,11 +330,15 @@ self-updating mechanism.
 
 If you encounter any issues, have feature requests, or would like to contribute, please let me know.
 
+## Acknowledgements
+
+Special thanks to **Adrian Lyjak and the contributors to [Obsidian Aloud TTS](https://github.com/adrianlyjak/obsidian-aloud-tts)**. Spaceforge has benefited greatly from their work on speech providers, audio caching and [Focus Reader](https://github.com/adrianlyjak/obsidian-aloud-tts/pull/198). We adapted parts of Aloud’s word timing, recognition point and media synchronization code under the MIT license. Spaceforge works independently of Aloud.
+
 ## License
 
 This plugin is licensed under the MIT License.
 
-It bundles two MIT-licensed libraries and nothing else:
+The two bundled MIT-licensed libraries are
 [ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs) (© open-spaced-repetition) for the FSRS
 scheduler, and [fzstd](https://github.com/101arrowz/fzstd) (© Arjun Barrett) to read the
 zstd-compressed collections inside a modern `.apkg` from Anki. Both are compiled into `main.js`.
@@ -339,7 +354,6 @@ zstd-compressed collections inside a modern `.apkg` from Anki. Both are compiled
 *   **FSRS Parameter Optimization Helper:** An in-plugin tool to help users fine-tune FSRS weights based on their personal review history, maximizing memory retention.
 *   **Flexible Manual Rescheduling:** More options to manually set a specific next review date for a note, offering greater control over your study schedule.
 *   **"Deck" / Topic-Based Reviews:** Allow focusing review sessions on specific topics (e.g., via tags or folders) or interleaving notes from different topics for comprehensive study.
-*   **Focus Mode:** A less cluttered UI during active review sessions to minimize distractions and enhance concentration.
 
 **III. User Experience & Study Workflow Improvements:**
 *   **Enhanced List Filtering & Sorting:** More options to filter (by text, tags) and sort (by title, ease, interval) notes in the review list with variable reading time, improving study organization.

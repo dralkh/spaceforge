@@ -1,3 +1,4 @@
+import { characterTimings, pollyTimings, speechifyTimings, WordTiming } from './focus-timeline';
 import { requestUrl } from 'obsidian';
 import type { TtsProviderId, TtsSettings } from '../../models/tts';
 import {
@@ -11,6 +12,7 @@ export type TtsAudioFormat = 'mp3' | 'wav';
 
 export interface TtsSynthesizedAudio {
     data: ArrayBuffer;
+    wordTimings?: WordTiming[];
     format: TtsAudioFormat;
 }
 
@@ -119,34 +121,13 @@ export const defaultTtsTransport: TtsHttpTransport = async (req: TtsHttpRequest)
         headers: req.headers,
         body: req.body,
         throw: false,
-    });
+    }).catch(() => { throw new Error('Speech service unavailable. Check your connection.'); });
     return normalizeRequestUrlResponse(res);
 };
 
-function parseErrorMessage(res: TtsHttpResponse, fallback: string): string {
-    if (res.json && typeof res.json === 'object') {
-        const obj = res.json as Record<string, unknown>;
-        if (typeof obj.message === 'string' && obj.message) return obj.message;
-        if (typeof obj.detail === 'string' && obj.detail) return obj.detail;
-        if (obj.error && typeof obj.error === 'object') {
-            const inner = obj.error as Record<string, unknown>;
-            if (typeof inner.message === 'string' && inner.message) return inner.message;
-        }
-        if (obj.base_resp && typeof obj.base_resp === 'object') {
-            const br = obj.base_resp as Record<string, unknown>;
-            if (typeof br.status_msg === 'string' && br.status_msg) return br.status_msg;
-        }
-    }
-    if (res.text && res.text.trim()) {
-        return res.text.trim().slice(0, 220);
-    }
-    return fallback;
-}
-
 function assertOk(provider: TtsProviderId, res: TtsHttpResponse, action: string): void {
     if (res.status >= 200 && res.status < 300) return;
-    const detail = parseErrorMessage(res, `HTTP ${res.status}`);
-    throw new TtsProviderError(provider, res.status, `${action} failed (${res.status}): ${detail}`);
+    throw new TtsProviderError(provider, res.status, `${action} failed (${res.status})`);
 }
 
 export function normalizeOpenAiCompatEndpoint(apiBase: string): string {
@@ -391,7 +372,7 @@ export function describeActiveTtsModel(settings: TtsSettings): {
                 provider: 'speechify',
                 apiUri: 'https://api.speechify.ai/v1/audio/speech',
                 model: settings.speechify_model || 'simba-3.2',
-                voice: settings.speechify_voice || 'dominic_32',
+                voice: settings.speechify_voice.trim() || 'dominic_32',
                 instructions: '',
                 speed: 1,
                 format: 'mp3',
@@ -435,7 +416,8 @@ export function validateTtsConfiguration(settings: TtsSettings): string | null {
             if (!settings.polly_region.trim()) return 'Amazon Polly AWS region is required.';
             return null;
         case 'speechify':
-            return settings.speechify_apiKey.trim() ? null : 'Speechify API key is required.';
+            if (!settings.speechify_apiKey.trim()) return 'Speechify API key is required.';
+            return settings.speechify_voice.trim() ? null : 'Speechify voice ID is required.';
     }
 }
 
@@ -560,14 +542,15 @@ export async function synthesizeSpeech(
         }
 
         case 'elevenlabs': {
+            const timed = settings.elevenlabsAlignment;
             const voiceId = encodeURIComponent(settings.elevenlabs_voice.trim());
             const res = await transport({
-                url: `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`,
+                url: `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}${timed ? '/with-timestamps' : ''}?output_format=mp3_44100_128`,
                 method: 'POST',
                 headers: {
                     'xi-api-key': settings.elevenlabs_apiKey.trim(),
                     'Content-Type': 'application/json',
-                    Accept: 'audio/mpeg',
+                    Accept: timed ? 'application/json' : 'audio/mpeg',
                 },
                 body: JSON.stringify({
                     text,
@@ -579,6 +562,14 @@ export async function synthesizeSpeech(
                 }),
             });
             assertOk('elevenlabs', res, 'ElevenLabs TTS');
+            if (timed) {
+                const payload = res.json as { audio_base64?: string; alignment?: unknown } | undefined;
+                if (typeof payload?.audio_base64 !== 'string' || !payload.audio_base64) {
+                    throw new Error('ElevenLabs returned no audio.');
+                }
+                return { data: base64ToArrayBuffer(payload.audio_base64), format: 'mp3',
+                    wordTimings: characterTimings(text, payload.alignment) };
+            }
             return { data: res.arrayBuffer, format: 'mp3' };
         }
 
@@ -673,7 +664,7 @@ export async function synthesizeSpeech(
                 throw new TtsProviderError(
                     'minimax',
                     400,
-                    `MiniMax TTS error (${json.base_resp.status_code}): ${json.base_resp.status_msg || 'Request failed'}`,
+                    `MiniMax TTS error (${json.base_resp.status_code})`,
                 );
             }
             const audioHex = json?.data?.audio;
@@ -737,33 +728,47 @@ export async function synthesizeSpeech(
         }
 
         case 'polly': {
-            const body = JSON.stringify({
-                Engine: settings.polly_engine || 'neural',
-                OutputFormat: 'mp3',
-                Text: text,
-                VoiceId: settings.polly_voiceId || 'Joanna',
-            });
-            const signed = await signAwsPollyRequest({
-                method: 'POST',
-                region: settings.polly_region || 'us-east-1',
-                path: '/v1/speech',
-                body,
-                accessKeyId: settings.polly_accessKeyId.trim(),
-                secretAccessKey: settings.polly_secretAccessKey.trim(),
-                contentType: 'application/json',
-            });
-            const res = await transport({
-                url: signed.url,
-                method: 'POST',
-                headers: signed.headers,
-                body,
-            });
+            const request = async (marks: boolean) => {
+                const body = JSON.stringify({
+                    Engine: settings.polly_engine || 'neural',
+                    ...(marks ? { OutputFormat: 'json', SpeechMarkTypes: ['word'] } : { OutputFormat: 'mp3' }),
+                    Text: text,
+                    VoiceId: settings.polly_voiceId || 'Joanna',
+                });
+                const signed = await signAwsPollyRequest({
+                    method: 'POST',
+                    region: settings.polly_region || 'us-east-1',
+                    path: '/v1/speech',
+                    body,
+                    accessKeyId: settings.polly_accessKeyId.trim(),
+                    secretAccessKey: settings.polly_secretAccessKey.trim(),
+                    contentType: 'application/json',
+                });
+                return transport({
+                    url: signed.url,
+                    method: 'POST',
+                    headers: signed.headers,
+                    body,
+                });
+            };
+            const res = await request(false);
             assertOk('polly', res, 'Amazon Polly TTS');
-            return { data: res.arrayBuffer, format: 'mp3' };
+            const audio: TtsSynthesizedAudio = { data: res.arrayBuffer, format: 'mp3' };
+            if (settings.pollyMarks) {
+                try {
+                    const marks = await request(true);
+                    assertOk('polly', marks, 'Polly speech marks');
+                    audio.wordTimings = pollyTimings(text, marks.text || new TextDecoder().decode(marks.arrayBuffer));
+                } catch {
+                    // Optional, separately billed marks must never retry a successful synthesis.
+                }
+            }
+            return audio;
+
         }
 
         case 'speechify': {
-            const pieces = splitTextForLimit(text, 1950);
+            const pieces = splitTextForLimit(text);
             const parts: ArrayBuffer[] = [];
             for (const piece of pieces) {
                 const res = await transport({
@@ -775,20 +780,19 @@ export async function synthesizeSpeech(
                     },
                     body: JSON.stringify({
                         input: piece,
-                        voice_id: settings.speechify_voice || 'dominic_32',
+                        voice_id: settings.speechify_voice.trim() || 'dominic_32',
                         model: settings.speechify_model || 'simba-3.2',
                         audio_format: 'mp3',
                     }),
                 });
                 assertOk('speechify', res, 'Speechify TTS');
-                const json = res.json as { audio_data?: string } | undefined;
-                if (!json?.audio_data) {
+                const json = res.json as { audio_data?: string; speech_marks?: unknown } | undefined;
+                if (typeof json?.audio_data !== 'string' || !json.audio_data) {
                     throw new TtsProviderError('speechify', 502, 'Speechify returned no audio_data.');
                 }
-                parts.push(base64ToArrayBuffer(json.audio_data));
-            }
-            if (parts.length === 1) {
-                return { data: parts[0], format: 'mp3' };
+                const data = base64ToArrayBuffer(json.audio_data);
+                if (pieces.length === 1) return { data, format: 'mp3', wordTimings: speechifyTimings(text, json.speech_marks) };
+                parts.push(data);
             }
             const totalLen = parts.reduce((sum, buf) => sum + buf.byteLength, 0);
             const combined = new Uint8Array(totalLen);
@@ -899,18 +903,36 @@ export async function listTtsVoices(
         }
 
         case 'speechify': {
-            if (!settings.speechify_apiKey.trim()) return [];
-            const res = await transport({
-                url: 'https://api.speechify.ai/v1/voices',
-                method: 'GET',
-                headers: { Authorization: `Bearer ${settings.speechify_apiKey.trim()}` },
-            });
-            assertOk('speechify', res, 'Speechify list voices');
-            const voices = Array.isArray(res.json) ? (res.json as Array<{ id: string; display_name?: string; locale?: string }>) : [];
-            return voices.slice(0, 100).map(v => ({
-                id: v.id,
-                label: v.display_name ? `${v.display_name} (${v.locale || ''})` : v.id,
-            }));
+            const key = settings.speechify_apiKey.trim();
+            if (!key) throw new Error('Speechify API key is required.');
+            const voices = new Map<string, string>();
+            const cursors = new Set<string>();
+            const params = new URLSearchParams({ limit: '200', model: settings.speechify_model || 'simba-3.2' });
+            for (let page = 0; page < 10; page++) {
+                const res = await transport({
+                    url: `https://api.speechify.ai/v1/voices?${params.toString()}`,
+                    method: 'GET', headers: { Authorization: `Bearer ${key}` },
+                });
+                assertOk('speechify', res, 'Speechify list voices');
+                const body = res.json as { voices?: unknown; data?: unknown; next_cursor?: unknown; has_more?: boolean } | null;
+                const rows = Array.isArray(body) ? body : body?.voices ?? body?.data;
+                if (!Array.isArray(rows)) throw new Error('Unreadable Speechify voice catalog.');
+                for (const row of rows as Record<string, unknown>[]) {
+                    const id = row?.id ?? row?.voice_id;
+                    if (typeof id !== 'string' || !id.trim() || voices.has(id)) continue;
+                    const name = row.display_name ?? row.name;
+                    const details = [row.locale, row.type === 'personal' ? 'cloned' : ''].filter(Boolean);
+                    voices.set(id, (typeof name === 'string' ? name : id) + (details.length ? ` (${details.join(', ')})` : ''));
+                }
+                const cursor = body?.next_cursor;
+                if (body?.has_more === false || typeof cursor !== 'string' || !cursor || cursors.has(cursor)) break;
+                cursors.add(cursor);
+                params.set('cursor', cursor);
+            }
+            const counts = new Map<string, number>();
+            for (const label of voices.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
+            return Array.from(voices, ([id, label]) => ({ id, label: counts.get(label) === 1 ? label : `${label} [${id}]` }));
+
         }
 
         case 'openaicompat':

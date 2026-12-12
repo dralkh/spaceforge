@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { audioTimeline, recognitionPoint, readingUnits, silentTimeline, unitIndex, validTimings } from '../services/tts/focus-timeline';
 
 import {
     StudyMindMap,
@@ -9,6 +10,7 @@ import {
 import {
     convertMindMapToAloudSegments,
     convertSummaryToAloudSegments,
+    convertTutorTurnsToAloudSegments,
     convertVisualGalleryToAloudSegments,
     convertVisualToAloudSegments,
 } from '../services/tts/study-aloud-converter';
@@ -225,4 +227,65 @@ test('converts all 9 StudyVisual kinds completely into aloud-readable educationa
     assert.match(joined, /Countercurrent multiplier/);
     assert.match(joined, /Step 1 of 2: Denaturation/);
     assert.match(joined, /rises overall/);
+});
+
+
+test('Medical decimals and abbreviations retain exact Markdown boundaries', () => {
+    const note = 'Dr. Brown measured **2.5 mg**. Next dose.';
+    const parts = chunkTextWithOffsets(note, 'sentence');
+    assert.equal(parts.length, 2);
+    assert.equal(note.slice(parts[0].start, parts[0].end), 'Dr. Brown measured **2.5 mg**.');
+    assert.match(parts[0].spokenText, /2\.5 mg/);
+    assert.deepEqual(convertTutorTurnsToAloudSegments([
+        { role: 'system', text: 'hidden grade' }, { role: 'tutor', text: 'visible' },
+    ]).map(s => [s.text, s.tutorTurnIndex]), [['Tutor: visible', 1]]);
+});
+
+test('Recognition points use whole graphemes and a single central repeated word', () => {
+    assert.equal(recognitionPoint('“abcdefghij!”')?.segment, 'e');
+    assert.equal(recognitionPoint('🌙 سَ')?.segment, 'سَ');
+    assert.equal(recognitionPoint('a\u0301')?.segment, 'a\u0301');
+    assert.equal(recognitionPoint('go go go')?.index, 3);
+    assert.equal(recognitionPoint('👩🏾‍⚕️ 2.5'), undefined);
+});
+
+test('Pacing, phrase gaps, media bounds and section fallback', () => {
+    const text = 'A word, another. Finish!';
+    const { words, duration } = silentTimeline(text);
+    assert.ok(words[3].seconds - words[2].seconds > words[1].seconds - words[0].seconds);
+    const units = readingUnits(text, words, 'Phrase');
+    assert.equal(units.length, 3);
+    assert.equal(unitIndex(units, units[1].seconds), 1);
+    assert.equal(validTimings(text, words.slice(1)), false);
+    assert.equal(validTimings(text, words, words[3].seconds), false);
+    assert.deepEqual(audioTimeline(text, words, NaN, true), []);
+    assert.deepEqual(audioTimeline(text, words, duration, true), words);
+    assert.equal(audioTimeline(text, undefined, duration * 2, true)[2].seconds, words[2].seconds * 2);
+});
+
+test('image filenames, aliases, alt text and URLs stay out of speech without shifting source offsets', () => {
+    const attachments = [
+        '![[Pasted image 2.3.png|320]]', '[[figures/Atlas.JPG|diagram]]',
+        '![caption](images/photo(1).png "title")', '<img src="data:image/png;base64,secret" alt="secret">',
+        '![diagram][fig]\n[fig]: media/sample.png',
+    ];
+    for (const attachment of attachments) {
+        assert.equal(cleanMarkdownForSpeech(attachment), '');
+        const text = 'Before.\n\n' + attachment + '\n\nAfter.';
+        for (const mode of ['sentence', 'paragraph'] as const) {
+            const spans = chunkTextWithOffsets(text, mode);
+            assert.deepEqual(spans.map(s => s.spokenText), ['Before.', 'After.']);
+            assert.equal(spans[1].start, text.indexOf('After'));
+        }
+    }
+    assert.equal(cleanMarkdownForSpeech('Read [[Lens|optics]] here.'), 'Read optics here.');
+});
+
+test('a paragraph-sized provider mark falls back to individual estimated words', () => {
+    const text = 'One entire passage. Another sentence.';
+    const marks = [{ start: 0, end: text.length, seconds: 0 }];
+    assert.equal(validTimings(text, marks), false);
+    const units = readingUnits(text, audioTimeline(text, marks, 3, true), 'Word');
+    assert.deepEqual(units.map(unit => text.slice(unit.start, unit.end).trim()),
+        ['One', 'entire', 'passage.', 'Another', 'sentence.']);
 });

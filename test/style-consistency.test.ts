@@ -18,8 +18,9 @@ test('every class the bar renders has a rule in its stylesheet', () => {
     const rendering = read('ui/review-strip.ts');
     const css = read('styles/review-strip.css');
 
+    // CSS custom properties are not DOM classes.
     const tokens = new Set(
-        [...rendering.matchAll(/sf-[a-z0-9-]+/g)]
+        [...rendering.matchAll(/(?<!--)sf-[a-z0-9-]+/g)]
             .map(match => match[0])
             // `sf-strip-grade-${variant}` is a prefix, covered by the variant check below.
             .filter(token => !token.endsWith('-'))

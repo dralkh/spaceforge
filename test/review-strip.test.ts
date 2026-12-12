@@ -17,6 +17,7 @@ interface Recorded {
     tabs: DockTab[];
     views: Array<string | undefined>;
     listens: number;
+    focuses: number;
     grades: number[];
     skips: number;
     previouses: number;
@@ -33,12 +34,13 @@ interface Recorded {
 
 function makeStrip(mcqAvailable = false): { strip: ReviewStrip; host: MiniElement; calls: Recorded } {
     const calls: Recorded = {
-        tabs: [], views: [], listens: 0,
+        tabs: [], views: [], listens: 0, focuses: 0,
         grades: [], skips: 0, previouses: 0, nexts: 0, postpones: 0, undos: 0, ends: 0,
         decisions: [], mcqTests: 0, mcqRegenerations: 0, removals: 0, hosts: [],
     };
     const strip = new ReviewStrip({
         onTab: (tab, view) => { calls.tabs.push(tab); calls.views.push(view); },
+        onFocus: () => { calls.focuses++; },
         onListen: () => { calls.listens += 1; },
         onGrade: (response) => calls.grades.push(response),
         onSkip: () => { calls.skips += 1; },
@@ -119,7 +121,7 @@ test('the header reads as the note, with its due state and scheduler on one quie
     const schedule = host.byClass('sf-strip-group-schedule')[0];
     const meta = schedule.byClass('sf-strip-meta')[0];
     assert.equal(flatten(meta), 'FSRS · review');
-    assert.match(meta.getAttribute('title') ?? '', /stability 12\.0/);
+    assert.match(meta.getAttribute('aria-description') ?? '', /stability 12\.0/);
 
     const due = host.byClass('sf-strip-group-due')[0];
     assert.equal(due.textOf('sf-strip-due'), '3d overdue');
@@ -148,7 +150,7 @@ test('the scheduler group keeps the short form on the line and the full string o
 
     const meta = host.byClass('sf-strip-group-schedule')[0].byClass('sf-strip-meta')[0];
     assert.equal(flatten(meta), 'SM-2 · 6d', 'the algorithm and the interval, without the word said twice');
-    assert.equal(meta.getAttribute('title'), 'SM-2 · interval 6d · ease 2.50', 'the whole scheduler string stays reachable');
+    assert.equal(meta.getAttribute('aria-description'), 'SM-2 · interval 6d · ease 2.50', 'the whole scheduler string stays reachable');
 });
 
 test('a fact with nothing to say gets no group at all', () => {
@@ -431,7 +433,7 @@ test('one tab row for everything: the study views flattened in, each count a bad
     assert.ok(tabs.every(tab => tab.getAttribute('role') === 'tab'));
     assert.deepEqual(tabs.map(tab => tab.hasClass('is-active')), [false, false, false, false, true, false]);
     assert.equal(tabs[4].getAttribute('aria-selected'), 'true');
-    assert.equal(tabs[0].getAttribute('title'), 'teach me these');
+    assert.equal(tabs[0].getAttribute('aria-description'), 'teach me these');
 
     host.byClass('sf-strip-tab-mcq')[0].click();
     host.byClass('sf-strip-tab-view-mindmap')[0].click();
@@ -457,6 +459,13 @@ test('read aloud sits at the end of the tab row and shows when it is playing', (
     const listen = host.byClass('sf-strip-listen')[0];
     assert.ok(listen, 'a speaker on the tab row');
     assert.equal(listen.getAttribute('aria-pressed'), 'false');
+    const focus = host.byClass('sf-strip-focus')[0];
+    assert.equal(focus.parent, listen.parent);
+    assert.notEqual(focus.parent?.getAttribute('role'), 'tablist');
+    assert.equal(focus.getAttribute('aria-pressed'), 'false');
+    focus.click();
+    assert.equal(calls.focuses, 1);
+    assert.equal(calls.listens, 0);
     listen.click();
     assert.equal(calls.listens, 1);
 
@@ -558,13 +567,13 @@ test('with cards in the run the counter counts the steps, and says what they are
 
     const count = host.byClass('sf-strip-progress-count')[0];
     assert.equal(count.text, '5/12 steps', 'six notes and six cards is twelve things to get through');
-    assert.equal(count.getAttribute('title'), '6 notes · 6 cards', 'and the split is one hover away');
+    assert.equal(count.getAttribute('aria-description'), '6 notes · 6 cards', 'and the split is available in the accessible description');
 
     // A queue of notes alone is still counted in notes, with nothing to split.
     strip.render(reviewingState({ position: { handled: 6, remaining: 17, total: 23, index: 6 }, queue: { notes: 23, cards: 0 } }));
     const notes = host.byClass('sf-strip-progress-count')[0];
     assert.equal(notes.text, '7/23 notes');
-    assert.equal(notes.getAttribute('title'), null, 'one number, and one thing it counts');
+    assert.equal(notes.getAttribute('aria-description'), null, 'one number, and one thing it counts');
 });
 
 test('the counter prints the run’s place, never a tally that has run ahead of it', () => {
@@ -646,7 +655,7 @@ test('every icon button draws its glyph inside a box of its own, so iPadOS canno
         tabs: { study: null, mcq: { label: 'MCQs', title: 'q' }, cards: null, active: null, listen: { playing: false } },
     }));
     const buttons = host.byClass('sf-strip-icon-button');
-    assert.equal(buttons.length, 6, 'undo, previous, next, more, end, and read aloud');
+    assert.equal(buttons.length, 7, 'undo, previous, next, more, end, read aloud and focus');
     for (const button of buttons) {
         // A bare SVG straight in the button is what collapsed to nothing under
         // Obsidian's mobile button padding; the span is the fixed-size box the
@@ -666,7 +675,7 @@ test('the line under the name is reading time: this note, then what is left of t
     assert.equal(time.textOf('sf-strip-time-note'), '4 min read');
     assert.equal(time.textOf('sf-strip-time-left'), '1h 20m left today');
     assert.equal(host.byClass('sf-strip-group-due').length, 0, 'how late a note is moves to the hover');
-    assert.match(time.getAttribute('title') ?? '', /Due: 3d overdue/);
+    assert.match(time.getAttribute('aria-description') ?? '', /Due: 3d overdue/);
 
     // A day picked on the calendar names that day; a total still being counted says the notes.
     strip.render(reviewingState({ timing: { note: '2 min', left: null, notesLeft: 3, scope: 'Nov 16' } }));

@@ -1,6 +1,8 @@
+import { validTimings, WordTiming } from './focus-timeline';
 import { Notice, normalizePath } from 'obsidian';
 import type SpaceforgePlugin from '../../main';
 import {
+    playbackRate,
     AloudImportPreview,
     detectAloudSettingsPreview,
     parseAloudTtsSettings,
@@ -13,6 +15,7 @@ import {
 import {
     chunkTextWithOffsets,
     hashTtsCacheKey,
+    maskSpeechImages,
     resolveAutomaticNoteRange,
 } from '../../utils/tts-text';
 import type { AloudSegment } from './study-aloud-converter';
@@ -32,6 +35,7 @@ import {
     synthesizeSpeech,
     TtsAudioFormat,
     TtsHttpTransport,
+    TtsProviderError,
     TtsSynthesizedAudio,
     TtsVoiceOption,
 } from './tts-providers';
@@ -40,6 +44,8 @@ export type TtsPlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'err
 
 export interface TtsPlayerSnapshot {
     status: TtsPlaybackStatus;
+    completed?: boolean;
+    sourceId?: string;
     title: string;
     notePath: string | null;
     sourceSurface: AloudSegment['targetSurface'] | null;
@@ -77,6 +83,27 @@ export class TtsPlayerService {
     private inflightAudio = new Map<string, Promise<TtsSynthesizedAudio>>();
     private runToken = 0;
     private synthesisChain: Promise<void> = Promise.resolve();
+
+    private completed = false;
+    private sourceId = '';
+    private timings?: WordTiming[];
+
+    clock() {
+        const clock = this.activeHandle?.clock?.();
+        return clock && { ...clock, marks: this.timings };
+    }
+
+    watchClock(listener: () => void): () => void {
+        return this.activeHandle?.onClock?.(listener) ?? (() => undefined);
+    }
+
+    seek(seconds: number): void {
+        this.activeHandle?.seek?.(seconds);
+    }
+
+    savePreferences(): void {
+        void this.deps.saveSettings?.();
+    }
 
     private status: TtsPlaybackStatus = 'idle';
     private title = '';
@@ -124,6 +151,8 @@ export class TtsPlayerService {
                 : null;
         return {
             status: this.status,
+            completed: this.completed,
+            sourceId: this.sourceId,
             title: this.title,
             notePath: this.notePath,
             sourceSurface: this.sourceSurface,
@@ -206,17 +235,19 @@ export class TtsPlayerService {
         sourceSurface: AloudSegment['targetSurface'];
         segments: AloudSegment[];
         startIndex?: number;
+        sourceId?: string;
         sourceMode?: TtsTargetSource;
     }): Promise<void> {
         const filtered = options.segments.filter(s => s.text.trim().length > 0);
         if (filtered.length === 0) {
-            this.status = 'idle';
+            this.stopInternal(true);
             this.errorMessage = 'Nothing readable found in this section.';
             this.emit();
             return;
         }
 
-        this.stopInternal(false);
+        this.stopInternal(false, false);
+        this.sourceId = options.sourceId ?? '';
         this.title = options.title;
         this.notePath = options.notePath;
         this.sourceSurface = options.sourceSurface;
@@ -241,28 +272,11 @@ export class TtsPlayerService {
         selectionFrom?: number;
         selectionTo?: number;
     }): Promise<void> {
-        const settings = this.deps.getSettings();
-        const range = resolveAutomaticNoteRange(options.markdown, options.selectionFrom, options.selectionTo);
-        const spans = chunkTextWithOffsets(range.text, settings.chunkType, range.start);
-        const segments: AloudSegment[] = spans.map((span, idx) => ({
-            id: `note-${idx}-${span.start}`,
-            text: span.spokenText,
-            label: `${options.title} · Part ${idx + 1}`,
-            targetSurface: 'note',
-            noteRange: { start: span.start, end: span.end },
-        }));
-
-        await this.playSegments({
-            title: options.title,
-            notePath: options.notePath,
-            sourceSurface: 'note',
-            segments,
-            sourceMode: 'note',
-        });
+        await this.playSegments({ ...buildNoteTrack(options, this.getSettings().chunkType), sourceMode: 'note' });
     }
 
     async togglePlayPause(): Promise<void> {
-        if (this.status === 'playing') {
+        if (this.status === 'playing' || this.status === 'loading') {
             this.pause();
             return;
         }
@@ -271,7 +285,7 @@ export class TtsPlayerService {
             return;
         }
         if (this.segments.length > 0) {
-            const idx = this.currentIndex >= 0 && this.currentIndex < this.segments.length ? this.currentIndex : 0;
+            const idx = !this.completed && this.currentIndex >= 0 && this.currentIndex < this.segments.length ? this.currentIndex : 0;
             await this.playIndex(idx);
         }
     }
@@ -286,11 +300,16 @@ export class TtsPlayerService {
     async resume(): Promise<void> {
         if (this.status !== 'paused') return;
         if (this.activeHandle) {
+            const handle = this.activeHandle;
+            const token = this.runToken;
             this.status = 'playing';
             this.emit();
             try {
-                await this.activeHandle.resume();
+                await handle.resume();
             } catch (err) {
+                if (token !== this.runToken || handle !== this.activeHandle || this.getSnapshot().status === 'paused') return;
+                handle.stop();
+                this.activeHandle = null;
                 this.status = 'error';
                 this.errorMessage = err instanceof Error ? err.message : String(err);
                 this.emit();
@@ -306,19 +325,24 @@ export class TtsPlayerService {
         this.stopInternal(true);
     }
 
-    private stopInternal(resetTrack: boolean): void {
+    private stopInternal(resetTrack: boolean, notify = true): void {
+        this.completed = false;
+        this.timings = undefined;
         this.runToken += 1;
         this.activeHandle?.stop();
         this.activeHandle = null;
         this.status = 'idle';
         this.errorMessage = null;
         if (resetTrack) {
+            this.notePath = null;
+            this.title = '';
+            this.sourceId = '';
             this.currentIndex = -1;
             this.segments = [];
             this.sourceSurface = null;
             this.autoScrollPausedByUser = false;
         }
-        this.emit();
+        if (notify) this.emit();
     }
 
     async next(): Promise<void> {
@@ -336,16 +360,26 @@ export class TtsPlayerService {
 
     async jumpTo(index: number): Promise<void> {
         if (index < 0 || index >= this.segments.length) return;
-        await this.playIndex(index);
+        if (this.activeHandle?.seekSection?.(index)) return;
+        await this.playIndex(index, this.status === 'paused');
     }
 
     setPlaybackRate(rate: number): void {
-        const clamped = Math.min(2.5, Math.max(0.5, Number(rate) || 1));
+        const clamped = playbackRate(rate);
         const settings = this.deps.getSettings();
         settings.playbackSpeed = clamped;
         this.activeHandle?.setRate(clamped);
+        this.checkRate();
         void this.deps.saveSettings?.();
         this.emit();
+    }
+
+    private checkRate(): void {
+        const actual = this.activeHandle?.actualRate?.();
+        if (actual && actual !== this.getSettings().playbackSpeed) {
+            this.getSettings().playbackSpeed = actual;
+            new Notice(`Device limited playback to ${actual}×.`);
+        }
     }
 
     setAutoScroll(enabled: boolean): void {
@@ -384,8 +418,11 @@ export class TtsPlayerService {
         return next;
     }
 
-    private async loadChunkAudio(text: string): Promise<TtsSynthesizedAudio> {
-        const settings = this.deps.getSettings();
+    private async loadChunkAudio(text: string, allowMarks = true): Promise<TtsSynthesizedAudio> {
+        const settings = { ...this.getSettings() };
+        if (!allowMarks) settings.pollyMarks = settings.elevenlabsAlignment = false;
+        const checked = (audio: TtsSynthesizedAudio) => validTimings(text, audio.wordTimings)
+            ? audio : { data: audio.data, format: audio.format };
         const desc = describeActiveTtsModel(settings);
         const key = hashTtsCacheKey({
             text,
@@ -405,7 +442,7 @@ export class TtsPlayerService {
             const cache = this.resolveCache();
             try {
                 const cached = await cache.getAudio(key);
-                if (cached) return cached;
+                if (cached) return checked(cached);
             } catch {
                 // Fall through to remote synthesis
             }
@@ -414,7 +451,7 @@ export class TtsPlayerService {
                 // Re-check cache once our turn in the queue arrives
                 try {
                     const cachedAfterWait = await cache.getAudio(key);
-                    if (cachedAfterWait) return cachedAfterWait;
+                    if (cachedAfterWait) return checked(cachedAfterWait);
                 } catch {
                     // Ignore cache read errors
                 }
@@ -422,7 +459,7 @@ export class TtsPlayerService {
                 let lastErr: unknown;
                 for (let attempt = 0; attempt < 3; attempt++) {
                     try {
-                        const synthesized = await synthesizeSpeech(text, settings, this.transport);
+                        const synthesized = checked(await synthesizeSpeech(text, settings, this.transport));
                         try {
                             await cache.saveAudio(key, synthesized);
                         } catch {
@@ -436,7 +473,7 @@ export class TtsPlayerService {
                         await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 500 : 1200));
                     }
                 }
-                throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+                throw lastErr instanceof TtsProviderError ? lastErr : new Error('Speech request failed. Check your connection and provider settings.');
             });
         })();
 
@@ -463,7 +500,9 @@ export class TtsPlayerService {
         }
     }
 
-    private async playIndex(index: number): Promise<void> {
+    private async playIndex(index: number, startPaused = false): Promise<void> {
+        this.completed = false;
+        this.timings = undefined;
         const token = ++this.runToken;
         this.activeHandle?.stop();
         this.activeHandle = null;
@@ -474,36 +513,49 @@ export class TtsPlayerService {
         }
 
         this.currentIndex = index;
-        this.status = 'loading';
+        this.status = startPaused ? 'paused' : 'loading';
         this.errorMessage = null;
         this.emit();
 
         try {
             const segment = this.segments[index];
-            const audio = await this.loadChunkAudio(segment.text);
+            const audio = await this.loadChunkAudio(segment.text, segment.id !== 'voice-test');
             if (token !== this.runToken) return;
 
-            void this.prefetchAhead(index, token);
+            this.timings = audio.wordTimings;
+            const paused = this.getSnapshot().status === 'paused';
 
             const rate = this.deps.getSettings().playbackSpeed;
-            const handle = this.sink.playChunk(audio, rate);
+            const handle = this.sink.playChunk(audio, rate, paused, {
+                first: index,
+                count: this.segments.length,
+                load: next => this.loadChunkAudio(this.segments[next].text),
+                select: (next, marks) => {
+                    if (token !== this.runToken) return;
+                    this.currentIndex = next;
+                    this.timings = marks;
+                    this.emit();
+                },
+            });
             if (token !== this.runToken) {
                 handle.stop();
                 return;
             }
             this.activeHandle = handle;
-            this.status = 'playing';
+            if (!paused && !handle.bufferedSections) void this.prefetchAhead(index, token);
+            this.checkRate();
+            this.status = paused ? 'paused' : 'playing';
             this.emit();
 
             void handle.finished.then(
                 reason => {
                     if (token !== this.runToken || reason === 'stopped') return;
-                    if (index + 1 < this.segments.length) {
-                        void this.playIndex(index + 1);
+                    if (this.currentIndex + 1 < this.segments.length) {
+                        void this.playIndex(this.currentIndex + 1);
                     } else {
                         this.activeHandle = null;
                         this.status = 'idle';
-                        this.currentIndex = -1;
+                        this.completed = true;
                         this.emit();
                     }
                 },
@@ -544,7 +596,7 @@ export class TtsPlayerService {
     }
 
     async fetchVoices(): Promise<TtsVoiceOption[]> {
-        return listTtsVoices(this.deps.getSettings(), this.transport);
+        return listTtsVoices({ ...this.deps.getSettings() }, this.transport);
     }
 
     /**
@@ -558,7 +610,7 @@ export class TtsPlayerService {
         const buffers: ArrayBuffer[] = [];
         let format: TtsAudioFormat = 'mp3';
         for (const seg of this.segments) {
-            const audio = await this.loadChunkAudio(seg.text);
+            const audio = await this.loadChunkAudio(seg.text, false);
             buffers.push(audio.data);
             format = audio.format;
         }
@@ -670,4 +722,67 @@ export class TtsPlayerService {
         this.sink.destroy();
         this.listeners.clear();
     }
+}
+
+export interface ReadingTrack {
+    title: string;
+    notePath: string;
+    sourceSurface: AloudSegment['targetSurface'];
+    sourceId: string;
+    location: string;
+    headings?: { level: number; text: string }[][];
+    segments: AloudSegment[];
+}
+
+/** Retain source context for display only. Never prepend headings to synthesis. */
+function headingPaths(markdown: string, spans: { start: number }[]) {
+    const headings: { start: number; level: number; text: string }[] = [];
+    let fence = '';
+    for (const match of markdown.matchAll(/^ {0,3}(\x60{3,}|~{3,}|#{1,6}(?=[ \t]))(.*)$/gm)) {
+        const marker = match[1];
+        if (fence) {
+            if (marker.startsWith(fence) && !match[2].trim()) fence = '';
+        } else if (marker.startsWith('#')) {
+            const text = maskSpeechImages(match[2]).replace(/\s+#+\s*$/, '').trim();
+            if (text) headings.push({ start: match.index, level: marker.length, text });
+        } else fence = marker;
+    }
+    const path: typeof headings = [];
+    let cursor = 0;
+    return spans.map(span => {
+        while (cursor < headings.length && headings[cursor].start <= span.start) {
+            const heading = headings[cursor++];
+            while (path.length && path[path.length - 1].level >= heading.level) path.pop();
+            path.push(heading);
+        }
+        return path.slice();
+    });
+}
+
+export function buildNoteTrack(options: {
+    title: string; notePath: string; markdown: string; selectionFrom?: number; selectionTo?: number;
+}, chunkType: TtsSettings['chunkType'], explicitSelection = false): ReadingTrack {
+    const { title, notePath, markdown, selectionFrom: from = 0, selectionTo: to = 0 } = options;
+    const range = explicitSelection
+        ? { start: from, end: to, text: markdown.slice(from, to), mode: 'selection' }
+        : resolveAutomaticNoteRange(markdown, options.selectionFrom, options.selectionTo);
+    const input = range.start || range.end !== markdown.length
+        ? maskSpeechImages(markdown).slice(range.start, range.end) : range.text;
+    const spans = chunkTextWithOffsets(input, chunkType, range.start);
+    return {
+        headings: headingPaths(markdown, spans),
+        title, notePath, sourceSurface: 'note', sourceId: `${range.mode}:${range.start}:${range.end}`,
+        location: range.mode === 'selection' ? 'Selection' : range.mode === 'cursor-to-end' ? 'from Cursor' : 'Note',
+        segments: spans.map((span, idx) => ({
+            id: `note-${idx}-${span.start}`, text: span.spokenText, label: `${title} · Part ${idx + 1}`,
+            targetSurface: 'note', noteRange: { start: span.start, end: span.end },
+        })),
+    };
+}
+
+export function matchesTrack(track: ReadingTrack, snapshot: TtsPlayerSnapshot): boolean {
+    return snapshot.notePath === track.notePath && snapshot.sourceSurface === track.sourceSurface &&
+        (!snapshot.sourceId || snapshot.sourceId === track.sourceId) &&
+        snapshot.segments.length === track.segments.length &&
+        track.segments.every((seg, i) => seg.id === snapshot.segments[i].id && seg.text === snapshot.segments[i].text);
 }

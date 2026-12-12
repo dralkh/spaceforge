@@ -1,5 +1,6 @@
 import { Notice, Platform, Plugin, TFile, normalizePath, TFolder } from 'obsidian';
 import { EventEmitter } from './utils/event-emitter';
+import { DEVICE_RATE } from './models/tts';
 import { DataStorage } from './data-storage';
 import { ReviewController } from './controllers/review-controller';
 import { ReviewFlowController } from './controllers/review-flow-controller';
@@ -1753,6 +1754,34 @@ export default class SpaceforgePlugin extends Plugin {
                 return true;
             },
         });
+
+        this.addCommand({
+            id: 'tts-toggle-focus',
+            name: 'Toggle focus reading in the Study dock',
+            checkCallback: checking => {
+                const dock = this.reviewFlowController?.getDock();
+                if (!dock?.hasReadingSource()) return false;
+                if (!checking) void dock.toggleFocus();
+                return true;
+            },
+        });
+        this.addCommand({
+            id: 'tts-silent-selection',
+            name: 'Read selection silently in the Study dock',
+            editorCheckCallback: (checking, editor, view) => {
+                const dock = this.reviewFlowController?.getDock();
+                if (!view.file || !dock?.hasReadingSource(view.file.path) || !editor.getSelection().trim()) return false;
+                if (!checking) void dock.toggleFocus(editor);
+                return true;
+            },
+        });
+        for (const direction of [-1, 1]) {
+            this.addCommand({
+                id: direction < 0 ? 'tts-slower' : 'tts-faster',
+                name: direction < 0 ? 'Decrease reading speed' : 'Increase reading speed',
+                callback: () => this.ttsService.setPlaybackRate(this.settings.tts.playbackSpeed + direction * DEVICE_RATE.step),
+            });
+        }
 
         this.addCommand({
             id: 'tts-read-aloud-review',

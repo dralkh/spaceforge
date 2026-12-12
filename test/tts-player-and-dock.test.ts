@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { MiniElement, installMiniDocument } from './support/mini-dom';
 import { DEFAULT_TTS_SETTINGS, normalizeTtsSettings } from '../models/tts';
 import { StudyVisualPack } from '../models/study-visuals';
-import { MemoryTtsCache } from '../services/tts/tts-cache';
+import { MemoryTtsCache, VaultTtsCache } from '../services/tts/tts-cache';
 import { TtsAudioSink, TtsPlaybackHandle } from '../services/tts/tts-audio-sink';
-import { TtsPlayerService } from '../services/tts/tts-player-service';
+import { buildNoteTrack, matchesTrack, TtsPlayerService } from '../services/tts/tts-player-service';
 import { ReviewDock } from '../ui/review-dock';
 import { StudyController } from '../controllers/study-controller';
 import { StudySummaryView } from '../ui/study-visual-board';
@@ -22,7 +22,10 @@ class FakeAudioSink implements TtsAudioSink {
         stop: () => void;
     }> = [];
 
-    playChunk(_audio: unknown, playbackRate: number): TtsPlaybackHandle {
+    duration = NaN;
+    notify = () => {};
+
+    playChunk(_audio: unknown, playbackRate: number, paused = false): TtsPlaybackHandle {
         let resolve!: (reason: 'ended' | 'stopped') => void;
         const finished = new Promise<'ended' | 'stopped'>(r => { resolve = r; });
         const stop = () => {
@@ -33,7 +36,7 @@ class FakeAudioSink implements TtsAudioSink {
         };
         const entry = {
             rate: playbackRate,
-            paused: false,
+            paused,
             stopped: false,
             complete: () => {
                 if (!entry.stopped) resolve('ended');
@@ -42,6 +45,11 @@ class FakeAudioSink implements TtsAudioSink {
         };
         this.handles.push(entry);
         return {
+            clock: () => ({ duration: this.duration, seconds: 0, advancing: false }),
+            onClock: listener => {
+                this.notify = listener;
+                return () => { this.notify = () => {}; };
+            },
             pause: () => { entry.paused = true; },
             resume: async () => { entry.paused = false; },
             stop,
@@ -374,6 +382,49 @@ test('ReviewDock integrates TtsPlayerBar and automatically selects and reads Min
 
     assert.ok(root.find(el => el.hasClass('sf-tts-bar')), 'ReviewDock mounts compact TtsPlayerBar');
 
+    settings.focusMode = 'Word';
+    await dock.toggleFocus();
+    assert.equal(sink.handles.length, 0);
+    assert.equal(dock.isExpanded(), false);
+    assert.equal(root.byClass('sf-focus').length, 1);
+    assert.equal(root.byClass('sf-tts-bar').length, 1);
+    await dock.toggleFocus();
+    assert.equal(root.byClass('sf-focus').length, 0);
+
+    // A chunk has no media clock during synthesis, then no duration before loadedmetadata.
+    await dock.toggleFocus();
+    const word = () => root.byClass('sf-focus-line')[0].textContent;
+    const switchMode = () => root.byClass('sf-focus-switch')[0].click();
+    const pending = ttsService.playNoteContent({
+        title: 'optics', notePath: 'notes/optics.md',
+        markdown: '---\ntopic: physics\n---\nLight bends across boundaries.',
+    });
+    assert.equal(ttsService.getSnapshot().status, 'loading');
+    assert.equal(word(), 'Light');
+    await pending;
+    assert.equal(word(), 'Light');
+    sink.duration = 3;
+    sink.notify();
+    assert.equal(word(), 'Light');
+    switchMode();
+    assert.equal(settings.focusSilent, true);
+    assert.equal(ttsService.getSnapshot().status, 'paused');
+    switchMode();
+    assert.equal(settings.focusSilent, false);
+    assert.equal(ttsService.getSnapshot().status, 'playing');
+    assert.equal(sink.handles.length, 1);
+    switchMode();
+    dock.setPath('notes/lenses.md');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(dock.tabState().listen?.focus, true);
+    assert.match(root.byClass('sf-focus-location')[0].textContent, /lenses/);
+    assert.equal(root.byClass('sf-tts-play-btn')[0].getAttribute('aria-label'), 'Read Silently');
+    assert.equal(ttsService.getSnapshot().status, 'idle');
+    assert.equal(sink.handles.length, 1);
+    await dock.toggleFocus();
+    dock.setPath('notes/optics.md');
+    settings.focusSilent = false;
+
     // Read mind map directly -> opens study tab, converts map to segments, highlights node
     await dock.readAloud('mindmap');
     const mmSnap = ttsService.getSnapshot();
@@ -394,6 +445,18 @@ test('ReviewDock integrates TtsPlayerBar and automatically selects and reads Min
     await dock.readAloud('summary');
     assert.equal(ttsService.getSnapshot().sourceSurface, 'summary');
     assert.match(ttsService.getSnapshot().segments[1].text, /Snell law/);
+
+    const previous = sink.handles.length;
+    const mounted = root.byClass('sf-study-panel')[0];
+    ttsService.pause();
+    await dock.toggleFocus();
+    assert.equal(dock.tabState().listen?.focus, true);
+    assert.equal(dock.tabState().view, 'summary');
+    root.byClass('sf-focus-head')[0].children[2].click();
+    assert.equal(sink.handles.length, previous);
+    assert.equal(ttsService.getSnapshot().status, 'paused');
+    await dock.toggleFocus();
+    assert.equal(root.byClass('sf-study-panel')[0], mounted);
 
     // Note mode reads note skipping frontmatter
     await dock.readAloud('note');
@@ -417,4 +480,125 @@ test('ReviewDock integrates TtsPlayerBar and automatically selects and reads Min
     await new Promise(resolve => setTimeout(resolve, 15));
     dock.destroy();
     ttsService.destroy();
+});
+
+test('Loading pause, rate, natural completion, cached replay, stop and stale response', async () => {
+    const sink = new FakeAudioSink();
+    const settings = normalizeTtsSettings({ provider: 'openai', openai_apiKey: 'test' });
+    let complete!: () => void;
+    let calls = 0;
+    const service = new TtsPlayerService({
+        getSettings: () => settings, sink, cache: new MemoryTtsCache(),
+        transport: async () => {
+            calls++;
+            await new Promise<void>(resolve => { complete = resolve; });
+            return { status: 200, arrayBuffer: new ArrayBuffer(3), headers: {}, text: '', json: null };
+        },
+    });
+    const options = { markdown: 'One two three.', title: 'A', notePath: 'A.md' };
+    const pending = service.playNoteContent(options);
+    service.pause();
+    await new Promise(resolve => setImmediate(resolve));
+    complete();
+    await pending;
+    assert.equal(service.getSnapshot().status, 'paused');
+    assert.equal(sink.handles[0].paused, true);
+    service.setPlaybackRate(5);
+    await service.resume();
+    assert.equal(sink.handles[0].rate, 5);
+    sink.handles[0].complete();
+    await Promise.resolve();
+    assert.equal(service.getSnapshot().completed, true);
+    assert.equal(service.getSnapshot().currentSegment?.text, options.markdown);
+    await service.togglePlayPause();
+    assert.equal(calls, 1);
+    const later = service.playNoteContent({ ...options, markdown: 'New text.' });
+    await new Promise(resolve => setImmediate(resolve));
+    service.stop();
+    complete();
+    await later;
+    assert.equal(sink.handles.length, 2);
+    assert.equal(service.getSnapshot().completed, false);
+    assert.equal(service.getSnapshot().currentSegment, null);
+    service.destroy();
+});
+
+test('Vault sidecars match the clip digest, and corrupt or absent marks preserve legacy audio', async () => {
+    const data = new Map<string, ArrayBuffer>();
+    const files = new Map<string, string>();
+    const vault = new VaultTtsCache({
+        exists: async key => data.has(key) || files.has(key),
+        read: async key => files.get(key)!,
+        write: async (key, value) => { files.set(key, value); },
+        readBinary: async key => data.get(key)!,
+        writeBinary: async (key, value) => { data.set(key, value); },
+        remove: async key => { files.delete(key); data.delete(key); },
+    }, '.tts');
+    const words = [{ start: 0, end: 3, seconds: 0.1 }];
+    await vault.saveAudio('sample', { format: 'mp3', data: new ArrayBuffer(4), wordTimings: words });
+    assert.deepEqual((await vault.getAudio('sample'))?.wordTimings, words);
+    data.set('.tts/sample.mp3', new ArrayBuffer(7));
+    assert.equal((await vault.getAudio('sample'))?.wordTimings, undefined);
+    files.set('.tts/sample.mp3.timing.json', '{bad');
+    assert.equal((await vault.getAudio('sample'))?.data.byteLength, 7);
+    files.delete('.tts/sample.mp3.timing.json');
+    assert.equal((await vault.getAudio('sample'))?.data.byteLength, 7);
+    files.set('.tts/unrelated.mp3.timing.json', 'unrelated');
+    await vault.clear();
+    assert.equal(files.get('.tts/unrelated.mp3.timing.json'), 'unrelated');
+});
+
+test('Distinct short selections and filtered tracks cannot inherit an unrelated clock', () => {
+    const options = { title: 'A', notePath: 'A.md', markdown: 'go go', selectionFrom: 0, selectionTo: 2 };
+    const first = buildNoteTrack(options, 'sentence', true);
+    const second = buildNoteTrack({ ...options, selectionFrom: 3, selectionTo: 5 }, 'sentence', true);
+    const service = new TtsPlayerService({ getSettings: () => DEFAULT_TTS_SETTINGS });
+    const snapshot = { ...service.getSnapshot(), ...first };
+    assert.ok(matchesTrack(first, snapshot));
+    assert.ok(!matchesTrack(second, snapshot));
+    assert.ok(!matchesTrack({ ...first, sourceId: 'pearls' }, snapshot));
+    service.destroy();
+});
+
+test('Export and voice sample bypass billed marks while opted-in Polly prefetch keeps one request per format', async () => {
+    const settings = normalizeTtsSettings({ provider: 'polly', polly_accessKeyId: 'test', polly_secretAccessKey: 'test',
+        pollyMarks: true, audioExportDestination: 'cache' });
+    const formats: string[] = [];
+    const service = new TtsPlayerService({
+        getSettings: () => settings, sink: new FakeAudioSink(), cache: new MemoryTtsCache(),
+        vaultAdapter: { exists: async () => true, write: async () => {}, read: async () => '', writeBinary: async () => {} },
+        transport: async req => {
+            const format = (JSON.parse(req.body!) as { OutputFormat: string }).OutputFormat;
+            formats.push(format);
+            return { status: format === 'json' ? 500 : 200, arrayBuffer: new ArrayBuffer(4), headers: {}, text: '', json: null };
+        },
+    });
+    await service.testVoice();
+    assert.deepEqual(formats, ['mp3']);
+    await service.playNoteContent({ title: 'A', notePath: 'A.md', markdown: 'Alpha.\n\nBeta.' });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual(formats, ['mp3', 'mp3', 'json', 'mp3', 'json']);
+    await service.clearCache();
+    await service.exportCurrentTrack();
+    assert.deepEqual(formats.slice(5), ['mp3', 'mp3']);
+    service.destroy();
+});
+
+test('Focus breadcrumbs follow section levels across a cursor range and ignore fenced headings', () => {
+    const markdown = '# One\n## Two\n~~~\n# Ignore\n~~~\n### Three\nBody here.\n## Next\nLast.';
+    const selectionFrom = markdown.indexOf('Body');
+    for (const mode of ['sentence', 'paragraph'] as const) {
+        const track = buildNoteTrack({ markdown, title: 'A', notePath: 'A.md', selectionFrom, selectionTo: selectionFrom }, mode);
+        const paths = track.headings?.map(path => path.map(h => h.text));
+        assert.deepEqual(paths?.[0], ['One', 'Two', 'Three']);
+        assert.deepEqual(paths?.at(-1), ['One', 'Next']);
+        assert.equal(track.segments[0].text, 'Body here.');
+    }
+});
+
+test('selection beginning inside an attachment cannot speak the rest of its filename', () => {
+    const markdown = 'Before ![[Pasted image 2026.01.png|400]] After.';
+    const track = buildNoteTrack({ markdown, notePath: 'A.md', title: 'A', selectionFrom: 15, selectionTo: markdown.length }, 'sentence', true);
+    assert.deepEqual(track.segments.map(s => s.text), ['After.']);
+    assert.equal(track.segments[0].noteRange?.start, markdown.indexOf('After'));
 });

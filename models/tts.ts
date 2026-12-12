@@ -1,5 +1,10 @@
 import type { SpaceforgeSettings } from './settings';
 
+export const DEVICE_RATE = { min: 0.5, max: 5, step: 0.05 };
+export function playbackRate(value: number): number {
+    return Number.isFinite(value) ? Math.min(DEVICE_RATE.max, Math.max(DEVICE_RATE.min, Math.round(value * 20) / 20)) : 1;
+}
+
 /**
  * All 11 TTS endpoints supported by obsidian-aloud-tts.
  */
@@ -53,6 +58,12 @@ export interface TtsSettings {
     provider: TtsProviderId;
     chunkType: TtsChunkType;
     playbackSpeed: number;
+    focusMode: 'Word' | 'Phrase' | 'Sentence';
+    focusOrp: boolean;
+    focusWpm: number;
+    focusSilent: boolean;
+    elevenlabsAlignment: boolean;
+    pollyMarks: boolean;
     autoScroll: boolean;
     defaultSource: TtsTargetSource;
     cacheType: TtsCacheType;
@@ -161,6 +172,12 @@ export const DEFAULT_TTS_SETTINGS: TtsSettings = {
     provider: 'openai',
     chunkType: 'sentence',
     playbackSpeed: 1.0,
+    focusMode: 'Phrase',
+    focusOrp: false,
+    focusWpm: 220,
+    focusSilent: false,
+    elevenlabsAlignment: false,
+    pollyMarks: false,
     autoScroll: true,
     defaultSource: 'auto',
     cacheType: 'local',
@@ -243,9 +260,16 @@ export function normalizeTtsSettings(raw: unknown): TtsSettings {
         ...src,
         provider: isTtsProviderId(src.provider) ? src.provider : DEFAULT_TTS_SETTINGS.provider,
         chunkType: src.chunkType === 'paragraph' ? 'paragraph' : 'sentence',
+        focusMode: src.focusMode === 'Word' || src.focusMode === 'Sentence' ? src.focusMode : 'Phrase',
+        focusOrp: src.focusOrp === true,
+        focusSilent: src.focusSilent === true,
+        focusWpm: typeof src.focusWpm === 'number' && Number.isFinite(src.focusWpm)
+            ? Math.max(100, Math.min(500, Math.round(src.focusWpm))) : 220,
+        elevenlabsAlignment: src.elevenlabsAlignment === true,
+        pollyMarks: src.pollyMarks === true,
         playbackSpeed:
             typeof src.playbackSpeed === 'number' && Number.isFinite(src.playbackSpeed)
-                ? Math.min(2.5, Math.max(0.5, src.playbackSpeed))
+                ? playbackRate(src.playbackSpeed)
                 : DEFAULT_TTS_SETTINGS.playbackSpeed,
         autoScroll: typeof src.autoScroll === 'boolean' ? src.autoScroll : DEFAULT_TTS_SETTINGS.autoScroll,
         defaultSource: isTargetSource(src.defaultSource) ? src.defaultSource : DEFAULT_TTS_SETTINGS.defaultSource,
@@ -331,6 +355,7 @@ export function parseAloudTtsSettings(raw: unknown): Partial<TtsSettings> | null
         'modelProvider' in src ||
         'openai_apiKey' in src ||
         'gemini_apiKey' in src ||
+        'speechify_apiKey' in src ||
         'elevenlabs_apiKey' in src ||
         'azure_apiKey' in src ||
         'polly_accessKeyId' in src ||
@@ -346,7 +371,7 @@ export function parseAloudTtsSettings(raw: unknown): Partial<TtsSettings> | null
         imported.chunkType = src.chunkType;
     }
     if (typeof src.playbackSpeed === 'number' && Number.isFinite(src.playbackSpeed)) {
-        imported.playbackSpeed = Math.min(2.5, Math.max(0.5, src.playbackSpeed));
+        imported.playbackSpeed = playbackRate(src.playbackSpeed);
     }
     if (typeof src.autoScrollPlayerView === 'boolean') {
         imported.autoScroll = src.autoScrollPlayerView;

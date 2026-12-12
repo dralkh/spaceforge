@@ -685,6 +685,7 @@ export function convertTutorTurnsToAloudSegments(
 
     const segments: AloudSegment[] = [];
     for (const { turn, index } of targetTurns) {
+        if (turn.role !== 'tutor' && turn.role !== 'user') continue;
         const clean = cleanMarkdownForSpeech(turn.text);
         if (!clean) continue;
         const speaker = turn.role === 'tutor' ? 'Tutor' : turn.role === 'user' ? 'You' : 'Study';

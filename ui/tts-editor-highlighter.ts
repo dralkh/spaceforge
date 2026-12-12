@@ -11,7 +11,7 @@ export class TtsEditorHighlighter {
     private app: App;
     private onManualScroll: () => void;
     private previewHighlightedEl: HTMLElement | null = null;
-    private boundScrollContainers = new WeakSet<HTMLElement>();
+    private boundScroller?: HTMLElement;
 
     constructor(app: App, onManualScroll: () => void) {
         this.app = app;
@@ -61,6 +61,13 @@ export class TtsEditorHighlighter {
 
     clear(): void {
         this.clearPreviewHighlight();
+        this.unbind();
+    }
+
+    private unbind(): void {
+        this.boundScroller?.removeEventListener('wheel', this.onManualScroll);
+        this.boundScroller?.removeEventListener('touchmove', this.onManualScroll);
+        this.boundScroller = undefined;
     }
 
     private findMarkdownViewForPath(notePath: string): MarkdownView | null {
@@ -84,23 +91,11 @@ export class TtsEditorHighlighter {
         const scroller =
             container.querySelector<HTMLElement>('.cm-scroller') ??
             container.querySelector<HTMLElement>('.markdown-preview-view');
-        if (!scroller || this.boundScrollContainers.has(scroller)) return;
-
-        this.boundScrollContainers.add(scroller);
-        scroller.addEventListener(
-            'wheel',
-            () => {
-                this.onManualScroll();
-            },
-            { passive: true },
-        );
-        scroller.addEventListener(
-            'touchmove',
-            () => {
-                this.onManualScroll();
-            },
-            { passive: true },
-        );
+        if (!scroller || scroller === this.boundScroller) return;
+        this.unbind();
+        this.boundScroller = scroller;
+        scroller.addEventListener('wheel', this.onManualScroll, { passive: true });
+        scroller.addEventListener('touchmove', this.onManualScroll, { passive: true });
     }
 
     private highlightCodeMirrorLine(view: MarkdownView, zeroBasedLine: number): void {

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0
+
+### Focus Reading
+
+- Open **Focus** next to **Listen** in the Study dock. Read a note, selection, summary, mind map, visual board or tutor conversation without losing your draft or review position.
+- Switch between offline silent reading (100–500 WPM) and narration (0.5×–5×). Choose Word, Phrase or Sentence, enable the optional letter guide and follow the note’s heading trail.
+- Keep Focus open when moving to the next review note. Image attachments are skipped, and loading a new section keeps the selected reading mode visible.
+
+### Narration
+
+- Supported MP3 playback follows the browser’s buffered audio across sections, speed changes, seeks and stalls. Cached audio remains playable without requesting new timestamps.
+- Speechify voice discovery now handles multiple pages. Speechify timestamps, optional ElevenLabs alignment and optional Amazon Polly speech marks can improve word timing. Polly charges separately for marks, including prefetched sections. Both opt-ins default to off.
+
+Special thanks to Adrian Lyjak and the [Obsidian Aloud TTS](https://github.com/adrianlyjak/obsidian-aloud-tts) contributors for their work on narration and Focus Reader.
+
 ## 1.3.1
 
 ### Read aloud

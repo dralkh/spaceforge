@@ -1796,7 +1796,11 @@ export class StudyPanel {
     }
 
     getTutorTurns(): Array<{ role: string; text: string }> {
-        return this.session?.getVisibleTranscript?.() ?? [];
+        const prompt = this.session?.getPendingPrompt()?.text;
+        return (this.session?.getVisibleTranscript?.() ?? []).map(turn => ({
+            role: turn.role,
+            text: turn.kind === 'explain' ? stripRestatedQuestion(turn.text, prompt) : turn.text,
+        }));
     }
 
     getNoteContent(): string {

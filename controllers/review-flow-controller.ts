@@ -134,6 +134,7 @@ export class ReviewFlowController {
             onRegenerateMCQs: () => { void this.regenerateMCQs(); },
             onRemoveFromSchedule: () => { void this.removeCurrentFromSchedule(); },
             onTab: (tab, view) => this.selectDockTab(tab, view),
+            onFocus: () => { void this.dock?.toggleFocus(); },
             onListen: () => this.dock?.toggleListen(),
             onHost: (host) => { void this.moveToHost(host); },
         });
@@ -1549,7 +1550,7 @@ export class ReviewFlowController {
         // Study and questions live under the bar too, so the note stays
         // readable while the tutor asks about it.
         const wantsDock = this.plugin.studyController
-            && (this.plugin.settings.studyEnabled || (this.plugin.settings.enableMCQ && !!this.plugin.mcqController));
+            && (this.plugin.ttsService || this.plugin.settings.studyEnabled || (this.plugin.settings.enableMCQ && !!this.plugin.mcqController));
         if (wantsDock) {
             this.dock ??= new ReviewDock(this.plugin, this.plugin.studyController, {
                 onSuggestion: (suggestion) => this.acceptSuggestion(suggestion),
@@ -1905,6 +1906,7 @@ export class ReviewFlowController {
     private handleKey(event: KeyboardEvent): void {
         if (!this.model.isActive()) return;
         const path = this.model.currentPath();
+        if (this.dock?.ownsFocusKey?.(event)) return;
         const editable = this.isEditableTarget(event.target);
         this.lastWasEditable = editable;
 

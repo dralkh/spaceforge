@@ -110,7 +110,7 @@ export interface StripState {
         /** Which of the study panel's views is on screen while study is open. */
         view?: StripStudyView | null;
         /** Read aloud, when there is a voice to read with. */
-        listen?: { playing: boolean } | null;
+        listen?: { playing: boolean; focus?: boolean } | null;
     };
     /**
      * What a finished sitting scored, marked on the grade row itself. The bar
@@ -133,6 +133,7 @@ export interface ReviewStripHandlers {
     onDecision: (action: LeechAction) => void;
     /** One of the tabs: a study view, the questions, the card sitting. */
     onTab: (tab: DockTab, view?: StripStudyView) => void;
+    onFocus?: () => void;
     /** Read aloud whatever is on screen, or pause what is playing. */
     onListen?: () => void;
     onTestWithMCQs: () => void;
@@ -152,6 +153,34 @@ export class ReviewStrip {
     /** Where the session lives, for the menu's marks. */
     private host: ReviewSessionHost = 'note';
     private element: HTMLElement | null = null;
+    private disconnectLayout?: () => void;
+
+    // Obsidian floats the status bar over the bottom-right leaf. Only reserve
+    // the intersecting height, so opening the sidebar frees up that space.
+    private watchLayout(container: HTMLElement): void {
+        const doc = container.ownerDocument;
+        const win = doc?.defaultView;
+        if (!win?.ResizeObserver) return;
+        const status = doc.querySelector<HTMLElement>('.status-bar');
+        const update = () => {
+            const box = container.getBoundingClientRect();
+            const bar = status?.getBoundingClientRect();
+            const underBar = bar && bar.width && bar.height && box.right > bar.left && box.left < bar.right &&
+                box.bottom > bar.top && box.top < bar.bottom;
+            const inset = underBar ? Math.ceil(box.bottom - bar.top) : 0;
+            container.setCssProps({ '--sf-strip-inset': inset ? `${inset}px` : '' });
+        };
+        const observer = new win.ResizeObserver(update);
+        observer.observe(container);
+        if (status) observer.observe(status);
+        win.addEventListener('resize', update);
+        update();
+        this.disconnectLayout = () => {
+            observer.disconnect();
+            win.removeEventListener('resize', update);
+            container.setCssProps({ '--sf-strip-inset': '' });
+        };
+    }
     private container: HTMLElement | null = null;
     private state: StripState | null = null;
     private handlers: ReviewStripHandlers;
@@ -180,10 +209,13 @@ export class ReviewStrip {
         this.container = container;
         this.element = container.createDiv({ cls: 'sf-strip' });
         container.addClass('sf-strip-host');
+        this.watchLayout(container);
         if (this.state) this.render(this.state);
     }
 
     unmount(): void {
+        this.disconnectLayout?.();
+        this.disconnectLayout = undefined;
         if (this.element) {
             this.element.remove();
         }
@@ -258,11 +290,11 @@ export class ReviewStrip {
 
         const identity = status.createDiv({ cls: 'sf-strip-group sf-strip-group-identity' });
         const title = identity.createDiv({ cls: 'sf-strip-title', text: state.title });
-        title.setAttribute('title', state.meta ? `${state.title} — ${state.meta}` : state.title);
+        title.setAttribute('aria-description', state.meta ? `${state.title} — ${state.meta}` : state.title);
 
         // One quiet line under the name: the due state when there is one, then
         // the scheduler in its short form. The whole scheduler string, ease and
-        // stability included, stays one hover away.
+        // stability included, remains available to screen readers.
         const [algorithm = '', context = ''] = state.meta.split(' · ');
         const interval = context.replace(/^interval\s+/, '');
         const scheduleText = [algorithm, interval].filter(Boolean).join(' · ');
@@ -272,7 +304,7 @@ export class ReviewStrip {
             if (timing) {
                 // "4 min read · 1h 20m left today": what this note costs, then
                 // what the rest of the sitting does. The due state moves to the
-                // hover — how late a note is changes nothing about reading it.
+                // accessible description.
                 const group = sub.createDiv({ cls: 'sf-strip-group sf-strip-group-time' });
                 group.createSpan({ cls: 'sf-strip-time-note', text: `${timing.note} read` });
                 const where = timing.scope ? `for ${timing.scope}` : 'today';
@@ -281,7 +313,7 @@ export class ReviewStrip {
                     cls: 'sf-strip-time-left',
                     text: timing.left ? `${timing.left} left ${where}` : `${notes} left ${where}`,
                 });
-                group.setAttribute('title', [
+                group.setAttribute('aria-description', [
                     `This note: about ${timing.note}`,
                     timing.left ? `Left ${where}: about ${timing.left} across ${notes}` : `Left ${where}: ${notes} (still counting)`,
                     state.dueLabel ? `Due: ${state.dueLabel}` : '',
@@ -293,7 +325,7 @@ export class ReviewStrip {
             if (scheduleText) {
                 const schedule = sub.createDiv({ cls: 'sf-strip-group sf-strip-group-schedule' });
                 const meta = schedule.createSpan({ cls: 'sf-strip-meta', text: scheduleText });
-                meta.setAttribute('title', state.meta);
+                meta.setAttribute('aria-description', state.meta);
             }
         }
 
@@ -308,7 +340,7 @@ export class ReviewStrip {
         // The keyboard reminders, printed only when asked for from the menu.
         if (this.helpOpen && state.hint && state.phase !== 'finished') {
             const help = el.createDiv({ cls: 'sf-strip-help-text', text: state.hint });
-            help.setAttribute('title', 'Click to hide');
+            help.setAttribute('aria-description', 'Click to hide');
             help.addEventListener('click', () => {
                 this.helpOpen = false;
                 help.remove();
@@ -342,7 +374,7 @@ export class ReviewStrip {
             button.setAttribute('type', 'button');
             button.setAttribute('role', 'tab');
             button.setAttribute('aria-selected', selected ? 'true' : 'false');
-            button.setAttribute('title', title);
+            button.setAttribute('aria-description', title);
             button.toggleClass('is-active', selected);
             button.createSpan({ cls: 'sf-strip-tab-label', text: label });
             if (count) button.createSpan({ cls: 'sf-strip-tab-count', text: count });
@@ -374,6 +406,23 @@ export class ReviewStrip {
             listen.addClass('sf-strip-listen');
             listen.toggleClass('is-playing', playing);
             listen.setAttribute('aria-pressed', String(playing));
+            if (this.handlers.onFocus) {
+                const focus = this.iconButton(bar, 'book-open', 'Toggle Focus reading', this.handlers.onFocus);
+                focus.addClass('sf-strip-focus');
+                focus.setAttribute('aria-pressed', String(!!tabs.listen.focus));
+            }
+        }
+        // A strip refresh replaces the row. Keep the selected tab clear of the edge fade
+        // without scrolling the editor or changing the dock's scroll position.
+        if (row.scrollWidth > row.clientWidth) {
+            const selected = row.querySelector<HTMLElement>('[aria-selected="true"]');
+            if (selected) {
+                const tab = selected.getBoundingClientRect();
+                const box = row.getBoundingClientRect();
+                if (tab.right > box.right - 20 || tab.left < box.left) {
+                    row.scrollLeft += tab.left + tab.width / 2 - box.left - box.width / 2;
+                }
+            }
         }
     }
 
@@ -431,18 +480,19 @@ export class ReviewStrip {
                 cls: `sf-strip-grade sf-strip-grade-${grade.variant}${suggested ? ' is-suggested' : ''}`,
             });
             button.setAttribute('type', 'button');
+            button.setAttribute('data-tooltip-classes', 'sf-strip-quiet');
             button.setAttribute('aria-label', suggested
                 ? `${grade.label} (${grade.key}) — the score suggests this grade, ${percent}`
                 : `${grade.label} (${grade.key})`);
-            button.setAttribute('title', `${grade.label}${grade.intervalText ? ` — next in ${grade.intervalText}` : ''} · key ${grade.key}`);
+            button.setAttribute('aria-description', `${grade.label}${grade.intervalText ? ` — next in ${grade.intervalText}` : ''} · key ${grade.key}`);
             const main = button.createSpan({ cls: 'sf-strip-grade-main' });
             main.createSpan({ cls: 'sf-strip-grade-label', text: grade.label });
             main.createSpan({ cls: 'sf-strip-grade-interval', text: grade.intervalText ?? '' });
             if (suggested) {
                 // The percentage belongs in the field it argues for.
                 const score = button.createSpan({ cls: 'sf-strip-grade-score', text: percent });
-                score.setAttribute('title', `${percent} on the questions — this is the grade your score implies`);
-                button.setAttribute('title', `Suggested: ${percent} of the questions were answered correctly, which implies ${suggestion.label}`);
+                score.setAttribute('aria-description', `${percent} on the questions — this is the grade your score implies`);
+                button.setAttribute('aria-description', `Suggested: ${percent} of the questions were answered correctly, which implies ${suggestion.label}`);
             }
             // Printed for keyboards only; a touch screen never shows it.
             button.createSpan({ cls: 'sf-strip-grade-key', text: grade.key });
@@ -462,7 +512,7 @@ export class ReviewStrip {
             const button = actions.createEl('button', { cls: `sf-strip-decision-button${choice.primary ? ' mod-cta' : ''}` });
             button.setAttribute('type', 'button');
             button.createSpan({ text: choice.label });
-            button.setAttribute('title', choice.description);
+            button.setAttribute('aria-description', choice.description);
             button.addEventListener('click', () => this.handlers.onDecision(choice.action));
         }
     }
@@ -493,7 +543,7 @@ export class ReviewStrip {
             const handoff = done.createDiv({ cls: 'sf-strip-next' });
             const go = handoff.createEl('button', { cls: 'sf-strip-next-button' });
             go.setAttribute('type', 'button');
-            go.setAttribute('title', next.title);
+            go.setAttribute('aria-description', next.title);
             const glyph = go.createSpan({ cls: 'sf-strip-next-icon' });
             setIcon(glyph, 'layers');
             go.createSpan({ text: next.label });
@@ -523,7 +573,7 @@ export class ReviewStrip {
         const progress = nav.createDiv({ cls: 'sf-strip-progress' });
         const count = progress.createSpan({ cls: 'sf-strip-progress-count', text: this.counterLabel(state, at) });
         const split = this.counterSplit(state);
-        if (split) count.setAttribute('title', split);
+        if (split) count.setAttribute('aria-description', split);
         this.addSecondaryButton(nav, 'chevron-right', 'Next (n)', this.handlers.onNext, true);
 
         this.addSecondaryButton(actions, 'more-horizontal', 'More', (event) => this.showMoreMenu(event), true);
@@ -550,7 +600,7 @@ export class ReviewStrip {
         const button = container.createEl('button', { cls: 'sf-strip-icon-button' });
         button.setAttribute('type', 'button');
         button.setAttribute('aria-label', title);
-        button.setAttribute('title', title);
+        button.setAttribute('data-tooltip-classes', 'sf-strip-quiet');
         const glyph = button.createSpan({ cls: 'sf-strip-icon' });
         setIcon(glyph, iconName);
         button.addEventListener('click', (event) => {

@@ -1,6 +1,7 @@
 import { Notice, Setting } from 'obsidian';
 import type SpaceforgePlugin from '../../main';
 import {
+    DEVICE_RATE,
     getActiveVoiceLabel,
     ONE_HOUR_MS,
     shareSpaceforgeApiKeys,
@@ -169,8 +170,9 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
 
     const addVoiceDiscoveryRow = (parent: HTMLElement, currentVoice: string, onSelect: (voiceId: string) => void) => {
         const row = new Setting(parent)
-            .setName('Discover TTS voices')
+            .setName(tts.provider === 'speechify' ? 'Check key and discover voices without synthesis' : 'Discover TTS voices')
             .setDesc('Fetch available voice IDs directly from this provider endpoint.');
+        let generation = 0;
         let selectEl: HTMLSelectElement | null = null;
         row.addDropdown(dd => {
             selectEl = dd.selectEl;
@@ -185,9 +187,14 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
         row.addButton(btn =>
             btn.setButtonText('Fetch voices').onClick(async () => {
                 if (!plugin.ttsService) return;
+                const request = ++generation;
+                const { provider, speechify_model, speechify_voice, speechify_apiKey } = tts;
+                const current = () => request === generation && tts.provider === provider &&
+                    speechify_model === tts.speechify_model && speechify_voice === tts.speechify_voice &&
+                    speechify_apiKey === tts.speechify_apiKey;
                 try {
                     const voices = await plugin.ttsService.fetchVoices();
-                    if (!selectEl) return;
+                    if (!selectEl?.isConnected || !current()) return;
                     selectEl.empty();
                     if (voices.length === 0) {
                         selectEl.createEl('option', { value: '', text: 'No remote voices returned' });
@@ -196,11 +203,11 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
                     selectEl.createEl('option', { value: '', text: `Select (${voices.length} voices)…` });
                     for (const v of voices) {
                         const opt = selectEl.createEl('option', { value: v.id, text: v.label });
-                        if (v.id === currentVoice) opt.selected = true;
+                        if (v.id === (tts.provider === 'speechify' ? tts.speechify_voice : currentVoice)) opt.selected = true;
                     }
                     showStatus(`Loaded ${voices.length} voice options for ${tts.provider}.`, 'ok');
                 } catch (err) {
-                    showStatus(err instanceof Error ? err.message : String(err), 'error');
+                    if (selectEl?.isConnected && current()) showStatus(err instanceof Error ? err.message : 'Voice discovery failed.', 'error');
                 }
             }),
         );
@@ -282,6 +289,12 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
             }
 
             case 'elevenlabs': {
+                new Setting(providerSlot).setName('ElevenLabs word timing')
+                    .setDesc('Request character alignment for newly narrated audio.')
+                    .addToggle(toggle => toggle.setValue(tts.elevenlabsAlignment).onChange(enabled => {
+                        tts.elevenlabsAlignment = enabled;
+                        save();
+                    }));
                 addTextField('TTS API key', tts.elevenlabs_apiKey, v => { tts.elevenlabs_apiKey = v; }, {
                     placeholder: 'Enter ElevenLabs API key',
                     secret: true,
@@ -413,6 +426,12 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
             }
 
             case 'polly': {
+                new Setting(providerSlot).setName('Polly speech marks')
+                    .setDesc('Extra charge for a separate request per part, including prefetched audio. Cached audio stays unchanged.')
+                    .addToggle(toggle => toggle.setValue(tts.pollyMarks).onChange(enabled => {
+                        tts.pollyMarks = enabled;
+                        save();
+                    }));
                 addTextField('AWS access key ID', tts.polly_accessKeyId, v => { tts.polly_accessKeyId = v; }, {
                     placeholder: 'Enter AWS access key ID',
                     secret: true,
@@ -447,6 +466,7 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
                 });
                 addListDropdownField('TTS model', SPEECHIFY_MODELS, tts.speechify_model || 'simba-3.2', v => {
                     tts.speechify_model = v;
+                    renderProviderFields();
                 });
                 addTextField('TTS voice', tts.speechify_voice, v => { tts.speechify_voice = v; }, {
                     placeholder: 'Enter voice ID',
@@ -496,10 +516,10 @@ export function renderTtsSettingsSection(container: HTMLElement, plugin: Spacefo
 
     new Setting(container)
         .setName('Playback speed')
-        .setDesc('Speed multiplier applied during audio playback (0.5x – 2.5x).')
+        .setDesc('Speed multiplier applied during audio playback (0.5× – 5×). If your device mutes fast audio, reduce the rate.')
         .addSlider(s =>
             s
-                .setLimits(0.5, 2.5, 0.05)
+                .setLimits(DEVICE_RATE.min, DEVICE_RATE.max, DEVICE_RATE.step)
                 .setValue(tts.playbackSpeed)
                 .setDynamicTooltip()
                 .onChange(v => {

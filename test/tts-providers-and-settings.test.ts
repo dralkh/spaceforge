@@ -320,3 +320,79 @@ test('saved audio defaults to the hidden .tts folder Aloud shares, and Aloud\'s 
     assert.equal(normalizeExportDestination(undefined), 'cache');
     assert.equal(normalizeTtsSettings({ audioExportDestination: 'vault', audioFolder: 'Audio' }).audioExportDestination, 'vault');
 });
+
+test('Speechify pages by model, disambiguates names, stops cursor cycles and accepts legacy arrays', async () => {
+    const settings = makeSettings({ provider: 'speechify', speechify_apiKey: 'fake', speechify_model: 'simba-3.0' });
+    const urls: URL[] = [];
+    const voices = await listTtsVoices(settings, async req => {
+        assert.equal(req.method, 'GET');
+        urls.push(new URL(req.url));
+        const row = { id: 'a', display_name: 'Kim', locale: 'en-US' };
+        return normalizeRequestUrlResponse({ status: 200, json: {
+            voices: urls.length === 1 ? [row] : [row, { ...row, id: 'b' }], next_cursor: 'again', has_more: true,
+        } });
+    });
+    assert.equal(urls.length, 2);
+    assert.equal(urls[1].searchParams.get('model'), 'simba-3.0');
+    assert.equal(urls[1].searchParams.get('cursor'), 'again');
+    assert.deepEqual(voices.map(v => v.label), ['Kim (en-US) [a]', 'Kim (en-US) [b]']);
+    assert.deepEqual(await listTtsVoices(settings, async () => normalizeRequestUrlResponse({
+        status: 200, json: [{ voice_id: 'old', name: 'Legacy' }],
+    })), [{ id: 'old', label: 'Legacy' }]);
+    await assert.rejects(listTtsVoices(settings, async () => normalizeRequestUrlResponse({
+        status: 401, text: 'fake private-note',
+    })), err => !/fake|private-note/.test(String(err)));
+});
+
+test('Speechify retains leading silence, repeated UTF-16 ranges and every character across parts', async () => {
+    const settings = makeSettings({ provider: 'speechify', speechify_apiKey: 'fake' });
+    const parts: string[] = [];
+    const transport: TtsHttpTransport = async req => {
+        parts.push((JSON.parse(req.body!) as { input: string }).input);
+        return normalizeRequestUrlResponse({ status: 200, json: {
+            audio_data: 'YQ==', speech_marks: { chunks: [{ value: 'go', start_time: 210 }, { value: 'go', start_time: 600 }] },
+        } });
+    };
+    const clip = await synthesizeSpeech('🍎 go  go', settings, transport);
+    assert.deepEqual(clip.wordTimings, [{ start: 3, end: 5, seconds: 0.21 }, { start: 7, end: 9, seconds: 0.6 }]);
+    parts.length = 0;
+    const long = 'A'.repeat(1899) + '👩🏾‍⚕️  go '.repeat(310);
+    const joined = await synthesizeSpeech(long, settings, transport);
+    assert.equal(parts.join(''), long);
+    assert.ok(parts.every(p => p.length <= 1900 && !/[\uD800-\uDBFF]$/.test(p)));
+    assert.equal(joined.wordTimings, undefined);
+});
+
+test('Polly marks are opt-in, convert bytes, and never retry usable audio on failure', async () => {
+    const settings = makeSettings({ provider: 'polly', polly_accessKeyId: 'fake', polly_secretAccessKey: 'fake' });
+    const formats: string[] = [];
+    const transport: TtsHttpTransport = async req => {
+        formats.push((JSON.parse(req.body!) as { OutputFormat: string }).OutputFormat);
+        return normalizeRequestUrlResponse({ status: 200, arrayBuffer: new ArrayBuffer(4), text:
+            formats.length === 3 ? '{"type":"word","start":5,"end":7,"time":350,"value":"é"}' : 'bad marks' });
+    };
+    await synthesizeSpeech('🍎 é', settings, transport);
+    settings.pollyMarks = true;
+    const audio = await synthesizeSpeech('🍎 é', settings, transport);
+    assert.deepEqual(audio.wordTimings, [{ start: 3, end: 4, seconds: 0.35 }]);
+    assert.equal((await synthesizeSpeech('🍎 é', settings, transport)).data.byteLength, 4);
+    assert.deepEqual(formats, ['mp3', 'mp3', 'json', 'mp3', 'json']);
+});
+
+test('ElevenLabs uses the timed endpoint only with explicit consent', async () => {
+    const settings = makeSettings({ provider: 'elevenlabs', elevenlabs_apiKey: 'fake', elevenlabs_voice: 'abc' });
+    const urls: string[] = [];
+    const transport: TtsHttpTransport = async req => {
+        urls.push(req.url);
+        return normalizeRequestUrlResponse({ status: 200, json: {
+            audio_base64: 'YQ==', alignment: { characters: ['🍎', ' ', 'é'], character_start_times_seconds: [0, 0.1, 0.2] },
+        } });
+    };
+    await synthesizeSpeech('🍎 é', settings, transport);
+    settings.elevenlabsAlignment = true;
+    const clip = await synthesizeSpeech('🍎 é', settings, transport);
+    assert.ok(!urls[0].includes('with-timestamps') && urls[1].includes('with-timestamps'));
+    assert.deepEqual(clip.wordTimings, [{ start: 3, end: 4, seconds: 0.2 }]);
+    assert.equal(normalizeTtsSettings({ playbackSpeed: 9 }).playbackSpeed, 5);
+    assert.equal(parseAloudTtsSettings({ modelProvider: 'speechify', playbackSpeed: 4.73 })?.playbackSpeed, 4.75);
+});

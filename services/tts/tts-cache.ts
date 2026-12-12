@@ -9,6 +9,13 @@ export interface TtsCacheAdapter {
     clear(): Promise<void>;
 }
 
+interface LocalAudioRecord {
+    key: string;
+    buffer: ArrayBuffer;
+    format: TtsAudioFormat;
+    wordTimings?: TtsSynthesizedAudio['wordTimings'];
+}
+
 interface CacheIndexEntry {
     key: string;
     format: TtsAudioFormat;
@@ -31,7 +38,7 @@ export class MemoryTtsCache implements TtsCacheAdapter {
 
     saveAudio(key: string, audio: TtsSynthesizedAudio): Promise<void> {
         this.entries.set(key, {
-            audio: { data: audio.data.slice(0), format: audio.format },
+            audio: { ...audio, data: audio.data.slice(0) },
             lastRead: Date.now(),
             size: audio.data.byteLength,
         });
@@ -99,11 +106,11 @@ export class IndexedDBTtsCache implements TtsCacheAdapter {
 
     async getAudio(key: string): Promise<TtsSynthesizedAudio | null> {
         const db = await this.open();
-        const record = await new Promise<{ key: string; buffer: ArrayBuffer; format: TtsAudioFormat } | undefined>(
+        const record = await new Promise<LocalAudioRecord | undefined>(
             (resolve, reject) => {
                 const tx = db.transaction(['audio'], 'readonly');
                 const req = tx.objectStore('audio').get(key);
-                req.onsuccess = () => resolve(req.result as { key: string; buffer: ArrayBuffer; format: TtsAudioFormat } | undefined);
+                req.onsuccess = () => resolve(req.result as LocalAudioRecord | undefined);
                 req.onerror = () => reject(req.error);
             },
         );
@@ -118,7 +125,7 @@ export class IndexedDBTtsCache implements TtsCacheAdapter {
             lastRead: Date.now(),
         } satisfies CacheIndexEntry);
 
-        return { data: record.buffer, format: record.format };
+        return { data: record.buffer, format: record.format, wordTimings: record.wordTimings };
     }
 
     async saveAudio(key: string, audio: TtsSynthesizedAudio): Promise<void> {
@@ -126,7 +133,7 @@ export class IndexedDBTtsCache implements TtsCacheAdapter {
         const copy = audio.data.slice(0);
         await new Promise<void>((resolve, reject) => {
             const tx = db.transaction(['audio', 'meta'], 'readwrite');
-            tx.objectStore('audio').put({ key, buffer: copy, format: audio.format });
+            tx.objectStore('audio').put({ key, buffer: copy, format: audio.format, wordTimings: audio.wordTimings });
             tx.objectStore('meta').put({
                 key,
                 format: audio.format,
@@ -200,7 +207,7 @@ const ALOUD_META_STORE = 'audioMetadata';
 /** Spaceforge's clips in Aloud's database carry this prefix, so they are told apart from Aloud's own. */
 export const SHARED_KEY_PREFIX = 'spaceforge:';
 
-interface AloudAudioRecord { hash: string; blob: Blob; format: TtsAudioFormat }
+interface AloudAudioRecord { hash: string; blob: Blob; format: TtsAudioFormat; wordTimings?: TtsSynthesizedAudio['wordTimings'] }
 interface AloudMetaRecord { hash: string; size: number; lastread: number; format: TtsAudioFormat }
 
 /**
@@ -313,13 +320,13 @@ export class AloudSharedTtsCache implements TtsCacheAdapter {
         const record = await AloudSharedTtsCache.run(
             db.transaction(ALOUD_AUDIO_STORE, 'readonly').objectStore(ALOUD_AUDIO_STORE).get(hash),
         ) as AloudAudioRecord | undefined;
-        if (!record?.blob) return null;
+        if (!record?.blob) return this.fallback.getAudio(key);
         const data = await record.blob.arrayBuffer();
         const format = record.format ?? 'mp3';
         const tx = db.transaction(ALOUD_META_STORE, 'readwrite');
         tx.objectStore(ALOUD_META_STORE).put({ hash, size: data.byteLength, lastread: Date.now(), format } satisfies AloudMetaRecord);
         await AloudSharedTtsCache.done(tx).catch(() => undefined);
-        return { data, format };
+        return { data, format, wordTimings: record.wordTimings };
     }
 
     async saveAudio(key: string, audio: TtsSynthesizedAudio): Promise<void> {
@@ -328,7 +335,7 @@ export class AloudSharedTtsCache implements TtsCacheAdapter {
         const hash = AloudSharedTtsCache.hash(key);
         const tx = db.transaction([ALOUD_AUDIO_STORE, ALOUD_META_STORE], 'readwrite');
         // A Blob, as Aloud stores it — never a bare buffer Aloud could not read.
-        tx.objectStore(ALOUD_AUDIO_STORE).put({ hash, blob: new Blob([audio.data.slice(0)]), format: audio.format } satisfies AloudAudioRecord);
+        tx.objectStore(ALOUD_AUDIO_STORE).put({ hash, blob: new Blob([audio.data.slice(0)]), format: audio.format, wordTimings: audio.wordTimings } satisfies AloudAudioRecord);
         tx.objectStore(ALOUD_META_STORE).put({ hash, size: audio.data.byteLength, lastread: Date.now(), format: audio.format } satisfies AloudMetaRecord);
         await AloudSharedTtsCache.done(tx);
     }
@@ -364,6 +371,11 @@ export class AloudSharedTtsCache implements TtsCacheAdapter {
         // What the old private database held is Spaceforge's too.
         await this.fallback.clear().catch(() => undefined);
     }
+}
+
+async function audioDigest(data: ArrayBuffer): Promise<string> {
+    const hash = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 export interface VaultAdapterLike {
@@ -459,8 +471,19 @@ export class VaultTtsCache implements TtsCacheAdapter {
             }
             const data = await this.adapter.readBinary(filePath);
             entry.lastRead = Date.now();
-            void this.saveIndex();
-            return { data, format: entry.format };
+            void this.saveIndex().catch(() => undefined);
+            const audio: TtsSynthesizedAudio = { data, format: entry.format };
+            try {
+                const path = filePath + '.timing.json';
+                if (await this.adapter.exists(path)) {
+                    const meta = JSON.parse(await this.adapter.read(path)) as {
+                        version: number; digest: string; words: TtsSynthesizedAudio['wordTimings'];
+                    };
+                    // The player validates offsets against its exact synthesis input on every hit.
+                    if (meta.version === 1 && meta.digest === await audioDigest(data)) audio.wordTimings = meta.words;
+                }
+            } catch { /* Metadata is optional, including on legacy hits. */ }
+            return audio;
         } catch {
             return null;
         }
@@ -472,6 +495,13 @@ export class VaultTtsCache implements TtsCacheAdapter {
         await this.ensureFolder();
         const filePath = this.audioPath(key, audio.format);
         await this.adapter.writeBinary(filePath, audio.data.slice(0));
+        if (audio.wordTimings) {
+            try {
+                await this.adapter.write(filePath + '.timing.json', JSON.stringify({
+                    version: 1, digest: await audioDigest(audio.data), words: audio.wordTimings,
+                }));
+            } catch { /* Preserve the playable clip. */ }
+        }
         this.index[key] = {
             key,
             format: audio.format,
@@ -492,6 +522,8 @@ export class VaultTtsCache implements TtsCacheAdapter {
                 try {
                     if (this.adapter.remove && (await this.adapter.exists(filePath))) {
                         await this.adapter.remove(filePath);
+                        const sidecar = filePath + '.timing.json';
+                        if (await this.adapter.exists(sidecar)) await this.adapter.remove(sidecar);
                     }
                 } catch {
                     // Best-effort cleanup
@@ -515,6 +547,8 @@ export class VaultTtsCache implements TtsCacheAdapter {
             try {
                 if (this.adapter.remove && (await this.adapter.exists(filePath))) {
                     await this.adapter.remove(filePath);
+                    const sidecar = filePath + '.timing.json';
+                    if (await this.adapter.exists(sidecar)) await this.adapter.remove(sidecar);
                 }
             } catch {
                 // Best-effort cleanup

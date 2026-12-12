@@ -286,7 +286,7 @@ export class DeckSessionView {
         const root = this.root;
         if (!root) return false;
         if (!root.isConnected) return false;
-        return root.closest('.sf-hidden') === null;
+        return root.closest('.sf-hidden') === null && !this.host?.inert;
     }
 
     /** Swap the card region between the card and the editor in it. */
@@ -619,6 +619,7 @@ export class DeckSessionView {
         // (space, the digits, Escape) belong to the reader's typing, not to the
         // card underneath.
         if (this.editorOpen) return;
+        if (this.host?.inert) return;
         const card = this.card;
         if (!card) return;
         if (isEditable(event.target) && event.target !== this.typeInput) return;

@@ -1,3 +1,4 @@
+import { sentenceEnds } from '../services/tts/focus-timeline';
 import type { TtsChunkType } from '../models/tts';
 
 export interface TtsTextSpan {
@@ -155,12 +156,25 @@ function cleanMarkdownTables(input: string): string {
     return result.join('\n');
 }
 
+// Mask before selecting or splitting sentences. A filename, caption, or URL can
+// contain punctuation, and a cursor can be in the middle of an attachment.
+// Replace each UTF-16 code unit separately to keep the note's offsets intact.
+export function maskSpeechImages(text: string): string {
+    const blank = (value: string) => value.replace(/[^\r\n]/g, ' ');
+    return text
+        .replace(/!\[\[[^\]\n]*\]\]/g, blank)
+        .replace(/\[\[[^\]\n|]+\.(?:png|jpe?g|gif|bmp|svg|webp|avif|heic|tiff?)(?:[?#|][^\]\n]*)?\]\]/gi, blank)
+        .replace(/!\[(?:\\.|[^\]\\])*\](?:\((?:\\.|[^()\\]|\((?:\\.|[^()\\])*\))*\)|\[[^\]\n]*\])/g, blank)
+        .replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, blank)
+        .replace(/^ {0,3}\[[^\]\n]+\]:\s*[^\n]*\.(?:png|jpe?g|gif|bmp|svg|webp|avif|heic|tiff?)\b[^\n]*/gim, blank);
+}
+
 /**
  * Clean Markdown, Obsidian syntax, tables, and LaTeX math for clear speech synthesis.
  */
 export function cleanMarkdownForSpeech(raw: string): string {
     if (!raw) return '';
-    let text = raw.replace(/\r\n/g, '\n');
+    let text = maskSpeechImages(raw).replace(/\r\n/g, '\n');
 
     // Remove YAML frontmatter if still present at start
     text = text.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, '');
@@ -183,12 +197,6 @@ export function cleanMarkdownForSpeech(raw: string): string {
     // Tables
     text = cleanMarkdownTables(text);
 
-    // Embedded images / attachments ![[file|alt]] -> ignore or alt
-    text = text.replace(/!\[\[([^|\]]+\|)?([^\]]+)\]\]/g, (_m, _pipe, label) => {
-        const clean = String(label ?? '').replace(/\.[a-z0-9]+$/i, '');
-        return clean ? `Image: ${clean}.` : '';
-    });
-
     // Obsidian wikilinks [[target|alias]] -> alias, [[target]] -> target
     text = text.replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, '$2');
     text = text.replace(/\[\[([^\]]+)\]\]/g, (_m, target) => {
@@ -196,8 +204,7 @@ export function cleanMarkdownForSpeech(raw: string): string {
         return parts[parts.length - 1] || String(target);
     });
 
-    // Markdown images ![alt](url) and links [label](url)
-    text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, (_m, alt) => (alt ? `Image: ${alt}.` : ''));
+    // Keep descriptive text for ordinary links.
     text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 
     // Callout markers > [!info] Title
@@ -246,16 +253,17 @@ export function chunkTextWithOffsets(
 ): TtsTextSpan[] {
     if (!text.trim()) return [];
     const spans: TtsTextSpan[] = [];
+    const masked = maskSpeechImages(text);
 
     if (mode === 'paragraph') {
-        const regex = /[^\r\n]+(?:\r?\n(?![ \t]*\r?\n)[^\r\n]+)*/g;
+        const regex = /[^\r\n]+(?:\r?\n(?![ \t]*\r?\n| {0,3}#{1,6}[ \t])[^\r\n]+)*/g;
         let match: RegExpExecArray | null;
-        while ((match = regex.exec(text)) !== null) {
+        while ((match = regex.exec(masked)) !== null) {
             const rawText = match[0];
             const spokenText = cleanMarkdownForSpeech(rawText);
             if (spokenText.length > 0 && /[a-zA-Z0-9\p{L}\p{N}]/u.test(spokenText)) {
                 spans.push({
-                    rawText,
+                    rawText: text.slice(match.index, match.index + rawText.length),
                     spokenText,
                     start: baseOffset + match.index,
                     end: baseOffset + match.index + rawText.length,
@@ -268,22 +276,23 @@ export function chunkTextWithOffsets(
     // Sentence mode: split paragraphs first so headings/bullets don't merge endlessly
     const paraRegex = /[^\r\n]+/g;
     let paraMatch: RegExpExecArray | null;
-    while ((paraMatch = paraRegex.exec(text)) !== null) {
+    while ((paraMatch = paraRegex.exec(masked)) !== null) {
         const line = paraMatch[0];
         const lineStart = baseOffset + paraMatch.index;
-        const sentRegex = /[^.!?\n]+(?:[.!?]+(?=\s|$)|$)/g;
-        let sentMatch: RegExpExecArray | null;
-        while ((sentMatch = sentRegex.exec(line)) !== null) {
-            const rawSegment = sentMatch[0];
+        let previous = 0;
+        for (const boundary of sentenceEnds(line)) {
+            const offset = previous;
+            const rawSegment = line.slice(previous, boundary);
+            previous = boundary;
             const trimmed = rawSegment.trim();
             if (!trimmed) continue;
             const leadingSpaces = rawSegment.indexOf(trimmed);
-            const start = lineStart + sentMatch.index + Math.max(0, leadingSpaces);
+            const start = lineStart + offset + Math.max(0, leadingSpaces);
             const end = start + trimmed.length;
             const spokenText = cleanMarkdownForSpeech(trimmed);
             if (spokenText.length > 0 && /[a-zA-Z0-9\p{L}\p{N}]/u.test(spokenText)) {
                 spans.push({
-                    rawText: trimmed,
+                    rawText: text.slice(start - baseOffset, end - baseOffset),
                     spokenText,
                     start,
                     end,
@@ -299,33 +308,23 @@ export function chunkTextWithOffsets(
  * Split a long text at sentence boundaries under maxLen (e.g. Speechify's 2000 char limit).
  */
 export function splitTextForLimit(text: string, maxLen = 1900): string[] {
-    const clean = text.trim();
-    if (!clean) return [];
-    if (clean.length <= maxLen) return [clean];
-
+    if (maxLen < 2) throw new RangeError('A chunk must fit a Unicode code point');
     const chunks: string[] = [];
-    let remaining = clean;
-    while (remaining.length > maxLen) {
-        const window = remaining.slice(0, maxLen);
-        let splitAt = Math.max(
-            window.lastIndexOf('. '),
-            window.lastIndexOf('! '),
-            window.lastIndexOf('? '),
-            window.lastIndexOf('\n'),
-        );
-        if (splitAt < maxLen * 0.4) {
-            splitAt = window.lastIndexOf(' ');
-        }
-        if (splitAt <= 0) {
-            splitAt = maxLen;
-        } else {
-            splitAt += 1;
-        }
-        const piece = remaining.slice(0, splitAt).trim();
-        if (piece) chunks.push(piece);
-        remaining = remaining.slice(splitAt).trim();
+    let start = 0;
+    const spans = typeof Intl.Segmenter === 'function'
+        ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)
+        : null;
+    while (text.length - start > maxLen) {
+        const limit = start + maxLen;
+        const space = text.lastIndexOf(' ', limit - 1);
+        let end = space > start + maxLen / 2 ? space + 1 : limit;
+        end = spans?.containing(end)?.index ?? end;
+        if (end <= start) end = limit;
+        if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) end--;
+        chunks.push(text.slice(start, end));
+        start = end;
     }
-    if (remaining) chunks.push(remaining);
+    if (start < text.length) chunks.push(text.slice(start));
     return chunks;
 }
 

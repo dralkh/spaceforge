@@ -218,6 +218,7 @@ export class McqRunner {
     setVisible(visible: boolean): void {
         if (this.visible === visible) return;
         this.visible = visible;
+        if (!visible) this.clearAutoAdvance();
         this.applyKeyBinding();
     }
 

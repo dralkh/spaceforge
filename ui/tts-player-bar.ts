@@ -1,5 +1,5 @@
-import { setIcon } from 'obsidian';
-import type { TtsTargetSource } from '../models/tts';
+import { Menu, setIcon } from 'obsidian';
+import { DEVICE_RATE, TtsTargetSource } from '../models/tts';
 import type { TtsPlayerService, TtsPlayerSnapshot } from '../services/tts/tts-player-service';
 
 export interface TtsPlayerBarHandlers {
@@ -13,7 +13,26 @@ export interface TtsPlayerBarHandlers {
     onResumeFollow?: () => void;
 }
 
-const SPEED_STEPS = [0.85, 1.0, 1.25, 1.5, 1.75, 2.0];
+export interface FocusTransport {
+    toggle(): void;
+    part(delta: number): void;
+    pace(event: MouseEvent): void;
+}
+
+export function paceMenu(event: MouseEvent, value: number, change: (v: number) => void, silent = false): void {
+    const menu = new Menu();
+    const step = silent ? 5 : DEVICE_RATE.step;
+    const label = (v: number) => silent ? `${v} WPM` : `${v}×`;
+    for (const direction of [-1, 1]) {
+        menu.addItem(item => item.setTitle((direction < 0 ? '−' : '+') + label(step))
+            .onClick(() => change(value + direction * step)));
+    }
+    menu.addSeparator();
+    for (const preset of silent ? [100, 150, 180, 220, 250, 300, 400, 500] : [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5]) {
+        menu.addItem(item => item.setTitle(label(preset)).setChecked(value === preset).onClick(() => change(preset)));
+    }
+    menu.showAtMouseEvent(event);
+}
 
 const SOURCE_OPTIONS: Array<{ value: TtsTargetSource; label: string }> = [
     { value: 'auto', label: 'On screen' },
@@ -51,6 +70,8 @@ export class TtsPlayerBar {
     private fillEl: HTMLElement | null = null;
     private unsubscribe: (() => void) | null = null;
     private selectedSource: TtsTargetSource = 'auto';
+    private focus: FocusTransport | null = null;
+    private home: HTMLElement | null = null;
     private lastPlayIcon = '';
 
     constructor(player: TtsPlayerService, handlers: TtsPlayerBarHandlers) {
@@ -64,15 +85,16 @@ export class TtsPlayerBar {
 
         const root = container.createDiv('sf-tts-bar');
         this.rootEl = root;
+        this.home = container;
 
         this.playBtn = this.iconButton(root, 'volume-2', 'Play / pause (reads what is on screen)', 'sf-tts-play-btn');
         this.playIconEl = this.playBtn.querySelector<HTMLElement>('.sf-tts-btn-icon');
-        this.playBtn.addEventListener('click', () => this.play());
+        this.playBtn.addEventListener('click', () => this.focus ? this.focus.toggle() : this.play());
 
-        this.prevBtn = this.iconButton(root, 'skip-back', 'Previous part', 'sf-tts-secondary');
-        this.prevBtn.addEventListener('click', () => void this.player.previous());
-        this.nextBtn = this.iconButton(root, 'skip-forward', 'Next part', 'sf-tts-secondary');
-        this.nextBtn.addEventListener('click', () => void this.player.next());
+        this.prevBtn = this.iconButton(root, 'skip-back', 'Previous part', 'sf-tts-secondary sf-tts-prev');
+        this.prevBtn.addEventListener('click', () => this.focus ? this.focus.part(-1) : void this.player.previous());
+        this.nextBtn = this.iconButton(root, 'skip-forward', 'Next part', 'sf-tts-secondary sf-tts-next');
+        this.nextBtn.addEventListener('click', () => this.focus ? this.focus.part(1) : void this.player.next());
 
         // What is being read, taking whatever width the row has left.
         const info = root.createDiv('sf-tts-info');
@@ -81,12 +103,11 @@ export class TtsPlayerBar {
 
         this.speedBtn = root.createEl('button', {
             cls: 'sf-tts-chip-btn sf-tts-secondary',
-            attr: { type: 'button', title: 'Reading speed (click to change)' },
+            attr: { type: 'button', 'data-tooltip-classes': 'sf-strip-quiet', 'aria-label': 'Reading speed' },
         });
-        this.speedBtn.addEventListener('click', () => {
-            const cur = this.player.getSettings().playbackSpeed;
-            const nextIdx = SPEED_STEPS.findIndex(s => s > cur + 0.02);
-            this.player.setPlaybackRate(nextIdx >= 0 ? SPEED_STEPS[nextIdx] : SPEED_STEPS[0]);
+        this.speedBtn.addEventListener('click', event => {
+            if (this.focus) this.focus.pace(event);
+            else paceMenu(event, this.player.getSettings().playbackSpeed, rate => this.player.setPlaybackRate(rate));
         });
 
         this.followBtn = this.iconButton(root, 'locate-fixed', 'Follow along: keep the part being read centred', 'sf-tts-follow-btn sf-tts-secondary');
@@ -104,35 +125,72 @@ export class TtsPlayerBar {
 
         const sourceSelect = root.createEl('select', {
             cls: 'sf-tts-source dropdown',
-            attr: { 'aria-label': 'What to read', title: 'What to read' },
+            attr: { 'aria-label': 'What to read', 'data-tooltip-classes': 'sf-strip-quiet' },
         });
         for (const opt of SOURCE_OPTIONS) {
             sourceSelect.createEl('option', { value: opt.value, text: opt.label });
         }
         sourceSelect.value = this.selectedSource;
-        sourceSelect.addEventListener('change', () => {
-            const nextSource = sourceSelect.value as TtsTargetSource;
+        const chooseSource = (nextSource: TtsTargetSource) => {
+            sourceSelect.value = nextSource;
             this.selectedSource = nextSource;
             this.player.getSettings().defaultSource = nextSource;
+            this.player.savePreferences();
             this.handlers.onSourceChange?.(nextSource);
             const status = this.player.getSnapshot().status;
             if (status === 'playing' || status === 'loading' || status === 'paused') {
                 void this.handlers.onReadTarget(nextSource);
             }
-        });
+        };
+        sourceSelect.addEventListener('change', () => chooseSource(sourceSelect.value as TtsTargetSource));
         this.sourceEl = sourceSelect;
 
-        this.exportBtn = this.iconButton(root, 'download', 'Save this audio', 'sf-tts-secondary');
+        this.exportBtn = this.iconButton(root, 'download', 'Save this audio', 'sf-tts-secondary sf-tts-export');
         this.exportBtn.addEventListener('click', () => void this.player.exportCurrentTrack());
 
         this.stopBtn = this.iconButton(root, 'square', 'Stop', 'sf-tts-secondary');
         this.stopBtn.addEventListener('click', () => this.player.stop());
+
+        const more = this.iconButton(root, 'ellipsis', 'More playback options', 'sf-tts-more');
+        more.addEventListener('click', event => {
+            const menu = new Menu();
+            menu.addItem(item => item.setTitle('Save this audio').onClick(() => { void this.player.exportCurrentTrack(); }));
+            for (const option of SOURCE_OPTIONS) {
+                menu.addItem(item => item.setTitle(option.label).setChecked(this.selectedSource === option.value)
+                    .onClick(() => chooseSource(option.value)));
+            }
+            menu.showAtMouseEvent(event);
+        });
 
         const progress = root.createDiv('sf-tts-progress');
         this.fillEl = progress.createDiv('sf-tts-progress-fill');
 
         this.unsubscribe = this.player.subscribe(snapshot => this.render(snapshot));
         return () => this.unmount();
+    }
+
+    present(host: HTMLElement | null, focus: FocusTransport | null): void {
+        this.focus = focus;
+        if (!this.rootEl) return;
+        (host ?? this.home)?.appendChild(this.rootEl);
+        this.lastPlayIcon = '';
+        if (!focus) {
+            if (this.playBtn) this.playBtn.disabled = false;
+            this.playBtn?.setAttribute('aria-label', 'Play / pause (reads what is on screen)');
+            this.render(this.player.getSnapshot());
+        }
+    }
+
+    updateFocus(label: string, playing: boolean, speed: string, index: number, count: number): void {
+        if (!this.playBtn || !this.playIconEl) return;
+        this.playBtn.setAttribute('aria-label', label);
+        this.playBtn.dataset.label = label;
+        this.playBtn.disabled = !count;
+        this.playIconEl.empty();
+        setIcon(this.playIconEl, playing ? 'pause' : 'play');
+        if (this.prevBtn) this.prevBtn.disabled = index <= 0;
+        if (this.nextBtn) this.nextBtn.disabled = index >= count - 1;
+        this.speedBtn?.setText(speed);
     }
 
     getSelectedSource(): TtsTargetSource {
@@ -157,7 +215,7 @@ export class TtsPlayerBar {
     private iconButton(parent: HTMLElement, icon: string, label: string, cls: string): HTMLButtonElement {
         const button = parent.createEl('button', {
             cls: `sf-tts-icon-btn ${cls}`,
-            attr: { type: 'button', title: label, 'aria-label': label },
+            attr: { type: 'button', 'data-tooltip-classes': 'sf-strip-quiet', 'aria-label': label },
         });
         setIcon(button.createSpan('sf-tts-btn-icon'), icon);
         return button;
@@ -165,7 +223,7 @@ export class TtsPlayerBar {
 
     private render(snapshot: TtsPlayerSnapshot): void {
         const root = this.rootEl;
-        if (!root) return;
+        if (!root || this.focus) return;
 
         const isActive =
             snapshot.status === 'playing' ||
@@ -207,7 +265,6 @@ export class TtsPlayerBar {
             const label = snapshot.autoScrollPausedByUser
                 ? 'Follow paused because you scrolled — click to resume'
                 : on ? 'Following along — click to stop' : 'Not following — click to follow along';
-            this.followBtn.setAttribute('title', label);
             this.followBtn.setAttribute('aria-label', label);
         }
 
@@ -242,6 +299,7 @@ export class TtsPlayerBar {
         this.unsubscribe?.();
         this.unsubscribe = null;
         this.rootEl?.remove();
+        this.home = null;
         this.rootEl = null;
         this.sourceEl = null;
         this.playBtn = null;

@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, TFile, setIcon } from 'obsidian';
+import { Editor, MarkdownView, Notice, TFile, setIcon } from 'obsidian';
 import SpaceforgePlugin from '../main';
 import { StudyController } from '../controllers/study-controller';
 import { StudyPanel } from './study-panel';
@@ -15,7 +15,8 @@ import {
     convertTutorTurnsToAloudSegments,
     convertVisualGalleryToAloudSegments,
 } from '../services/tts/study-aloud-converter';
-import type { TtsPlayerService, TtsPlayerSnapshot } from '../services/tts/tts-player-service';
+import { FocusReader } from './focus-reader';
+import { buildNoteTrack, matchesTrack, ReadingTrack, TtsPlayerService, TtsPlayerSnapshot } from '../services/tts/tts-player-service';
 import { TtsEditorHighlighter } from './tts-editor-highlighter';
 import { TtsPlayerBar } from './tts-player-bar';
 
@@ -84,7 +85,7 @@ export interface DockTabState {
     /** The study panel's view on screen (or the one it will open on). */
     view: DockStudyView;
     /** Read aloud, when a voice is ready and there is a note to read. */
-    listen: { playing: boolean } | null;
+    listen: { playing: boolean; focus?: boolean } | null;
 }
 
 /** What the bar and the controller need from the dock. */
@@ -169,6 +170,8 @@ export class ReviewDock {
     private cardsPanel: HTMLElement | null = null;
     /** The teardown the sitting's own mount returned; the dock's to call. */
     private cardsTeardown: (() => void) | null = null;
+    private reader: FocusReader | null = null;
+    private captureId = 0;
     private ttsBarHost: HTMLElement | null = null;
     private ttsBar: TtsPlayerBar | null = null;
     private ttsUnsubscribe: (() => void) | null = null;
@@ -188,6 +191,7 @@ export class ReviewDock {
         // Re-appending keeps the dock last, under the bar, whenever the bar is
         // re-mounted for a new leaf.
         container.appendChild(this.root as HTMLElement);
+        this.reader?.moved();
         // The handle sizes the whole session block, so it sits at that block's
         // top edge — above the grade row, not tucked below it. The strip is
         // mounted just before this, so it is the thing to sit in front of.
@@ -210,7 +214,17 @@ export class ReviewDock {
     /** Follow the note the bar is on. */
     setPath(path: string | null): void {
         if (this.path === path) return;
+        const previous = this.path;
         this.path = path;
+        this.captureId++;
+        this.editorHighlighter?.clear();
+        const player = this.getTtsService();
+        const snapshot = player?.getSnapshot();
+        if (!path) this.closeFocus(false);
+        if (snapshot && previous && snapshot.notePath === previous &&
+            (snapshot.status === 'error' || (this.reader && matchesTrack(this.reader.track, snapshot)))) {
+            player?.stop();
+        }
         // A sitting belongs to the note it was taken on.
         this.teardownContent();
         this.mcqDoneFor = null;
@@ -221,7 +235,21 @@ export class ReviewDock {
         // sitting, so the panel is rebuilt for the note the bar is now on
         // instead of the dock folding itself away and waiting for a click. A
         // dock that is already closed stays closed.
-        if (this.expanded) {
+        const reader = this.reader;
+        if (reader && path && player) {
+            const surface = reader.track.sourceSurface;
+            const generated = surface !== 'note' && surface !== 'tutor' && this.capture(surface, path);
+            const track = generated && generated.segments.length ? generated : this.capture('note', path);
+            if (track) reader.replaceTrack(track);
+            else {
+                reader.replaceTrack(buildNoteTrack({
+                    title: path.split('/').pop() || path, notePath: path, markdown: '',
+                }, player.getSettings().chunkType));
+                void this.resolveTrack('note').then(next => {
+                    if (next && reader === this.reader) reader.replaceTrack(next);
+                });
+            }
+        } else if (this.expanded) {
             this.renderContent();
         }
         this.refresh();
@@ -237,8 +265,10 @@ export class ReviewDock {
     }
 
     openTab(tab: DockTab, view?: DockStudyView): void {
+        const reading = !!this.reader;
+        this.closeFocus(false);
         const current = this.currentStudyView();
-        if (this.expanded && this.tab === tab && (tab !== 'study' || !view || view === current)) {
+        if (!reading && this.expanded && this.tab === tab && (tab !== 'study' || !view || view === current)) {
             // Pressing the open tab puts the panel away.
             this.setExpanded(false);
             return;
@@ -261,23 +291,68 @@ export class ReviewDock {
     toggleListen(): void {
         const tts = this.getTtsService();
         if (!tts || !this.path) return;
-        const snapshot = tts.getSnapshot();
-        const active = snapshot.status === 'playing' || snapshot.status === 'loading' || snapshot.status === 'paused';
-        const onScreen = this.resolveReadAloudSource('auto', this.path);
-        // Play means "read what I am looking at". Only the track already
-        // reading this very view is paused or resumed; a track left over from
-        // another view (or another note) gives way to the one on screen.
-        if (active && snapshot.notePath === this.path && snapshot.sourceSurface === onScreen) {
-            void tts.togglePlayPause();
+        if (this.reader) {
+            this.reader.listen();
             return;
         }
-        void this.readAloud(onScreen);
+        void this.readAloud('auto', true);
     }
 
-    /** True while the track playing is reading the view on screen. */
     private trackOnScreen(snapshot: TtsPlayerSnapshot): boolean {
         if (!this.path || snapshot.notePath !== this.path) return false;
-        return snapshot.sourceSurface === this.resolveReadAloudSource('auto', this.path);
+        if (this.reader) return matchesTrack(this.reader.track, snapshot);
+        const surface = this.resolveReadAloudSource('auto', this.path);
+        if (snapshot.sourceSurface !== surface) return false;
+        const track = this.capture(surface, this.path);
+        return track ? matchesTrack(track, snapshot) : surface === 'note';
+    }
+
+    hasReadingSource(path?: string): boolean {
+        return !!this.path && (!path || path === this.path) && !!this.ttsBar;
+    }
+
+    ownsFocusKey(event: KeyboardEvent): boolean {
+        return !!this.reader?.root.contains(event.target as Node);
+    }
+
+    async toggleFocus(selection?: Editor): Promise<void> {
+        if (this.reader && !selection) {
+            this.closeFocus();
+            return;
+        }
+        const player = this.getTtsService();
+        if (!this.path || !this.inner || !player || !this.ttsBar) return;
+        const sourcePath = this.path;
+        const track = await this.resolveTrack(selection ? 'note' : 'auto', selection);
+        if (!track || !this.inner || sourcePath !== this.path) return;
+        this.closeFocus(false);
+        this.root?.addClass('sf-reading');
+        this.host?.addClass('is-open');
+        this.runner?.setVisible(false);
+        this.setPanelInert(true);
+        this.reader = new FocusReader(this.inner, track, player, this.ttsBar, () => this.closeFocus());
+        this.handlers.onTabs?.(this.tabState());
+        if (selection && track.segments.length) this.reader.startSilent();
+    }
+
+    private setPanelInert(inert: boolean): void {
+        for (const panel of [this.cardsPanel, this.mcqPanel, this.studyHost]) {
+            if (panel) panel.inert = inert;
+        }
+    }
+
+    private closeFocus(restore = true): void {
+        this.captureId++;
+        if (!this.reader) return;
+        this.reader.destroy();
+        this.reader = null;
+        this.root?.removeClass('sf-reading');
+        this.host?.toggleClass('is-open', this.expanded);
+        this.setPanelInert(false);
+        if (restore && this.expanded && !this.panelElement(this.tab)) this.renderContent();
+        this.runner?.setVisible(this.expanded && this.tab === 'mcq');
+        this.handlers.onTabs?.(this.tabState());
+        if (restore) this.root?.parentElement?.querySelector<HTMLElement>('.sf-strip-focus')?.focus({ preventScroll: true });
     }
 
     /**
@@ -311,6 +386,7 @@ export class ReviewDock {
      * land on a card nobody can see.
      */
     showCards(): void {
+        this.closeFocus(false);
         if (!this.hasCardSitting()) return;
         if (this.expanded && this.tab === 'cards') return;
         this.tab = 'cards';
@@ -346,7 +422,7 @@ export class ReviewDock {
      */
     isCardSittingHidden(): boolean {
         if (!this.hasCardSitting()) return false;
-        return !(this.expanded && this.tab === 'cards');
+        return !!this.reader || !(this.expanded && this.tab === 'cards');
     }
 
     /**
@@ -376,6 +452,7 @@ export class ReviewDock {
     }
 
     destroy(): void {
+        this.closeFocus(false);
         this.ttsUnsubscribe?.();
         this.ttsUnsubscribe = null;
         this.ttsBar?.unmount();
@@ -452,7 +529,7 @@ export class ReviewDock {
         this.grip = this.inner.createDiv('sf-dock-grip');
         // The handle is the dock's top edge: say what it does, since a bare
         // strip of pixels explains nothing.
-        this.grip.setAttribute('title', 'Drag to resize · double-click to reset');
+        this.grip.setAttribute('aria-description', 'Drag to resize · double-click to reset');
         this.grip.addEventListener('dblclick', () => {
             this.plugin.settings.reviewDockHeight = 0;
             void this.plugin.savePluginData().then(
@@ -476,18 +553,19 @@ export class ReviewDock {
     private attachResize(): void {
         const grip = this.grip;
         if (!grip) return;
+        let win = grip.ownerDocument?.defaultView ?? window;
         let startY = 0;
         let startHeight = 0;
 
         const onMove = (event: PointerEvent) => {
-            const limit = Math.min(Math.round(window.innerHeight * 0.85), Math.max(MIN_DOCK_HEIGHT, Math.round(window.innerHeight - 220)));
+            const limit = Math.min(Math.round(win.innerHeight * 0.85), Math.max(MIN_DOCK_HEIGHT, Math.round(win.innerHeight - 220)));
             const next = Math.max(MIN_DOCK_HEIGHT, Math.min(limit, startHeight + (startY - event.clientY)));
             // A dragged height is user data; the stylesheet decides what to do with it.
             if (this.inner) this.inner.setCssProps({ '--sf-dock-height': `${next}px` });
         };
         const onUp = () => {
-            window.removeEventListener('pointermove', onMove);
-            window.removeEventListener('pointerup', onUp);
+            win.removeEventListener('pointermove', onMove);
+            win.removeEventListener('pointerup', onUp);
             const height = this.inner ? Math.round(this.inner.getBoundingClientRect().height) : 0;
             if (height > 0) {
                 this.plugin.settings.reviewDockHeight = height;
@@ -500,17 +578,18 @@ export class ReviewDock {
         const onDown = (event: PointerEvent) => {
             if (!this.inner) return;
             event.preventDefault();
+            win = grip.ownerDocument?.defaultView ?? window;
             startY = event.clientY;
             startHeight = Math.round(this.inner.getBoundingClientRect().height);
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
+            win.addEventListener('pointermove', onMove);
+            win.addEventListener('pointerup', onUp);
         };
 
         grip.addEventListener('pointerdown', onDown);
         this.detachResize = () => {
             grip.removeEventListener('pointerdown', onDown);
-            window.removeEventListener('pointermove', onMove);
-            window.removeEventListener('pointerup', onUp);
+            win.removeEventListener('pointermove', onMove);
+            win.removeEventListener('pointerup', onUp);
         };
     }
 
@@ -587,7 +666,7 @@ export class ReviewDock {
         // A hidden runner keeps the sitting's place but lets go of the
         // keyboard: a question nobody can see must not answer the reader's
         // keys, the same rule the card lane states with isCardSittingHidden().
-        if (kind === 'mcq') this.runner?.setVisible(show);
+        if (kind === 'mcq') this.runner?.setVisible(show && !this.reader);
     }
 
     /**
@@ -718,113 +797,78 @@ export class ReviewDock {
     /**
      * Trigger aloud playback with Aloud-inspired automatic selection or explicit surface target.
      */
-    async readAloud(requestedSource: TtsTargetSource = 'auto'): Promise<void> {
-        const ttsService = this.getTtsService();
-        if (!ttsService) {
-            new Notice('Text-to-Speech service is not ready.');
+    async readAloud(requested: TtsTargetSource = 'auto', toggle = false): Promise<void> {
+        const player = this.getTtsService();
+        if (!player || !this.path) return;
+        if (this.reader && requested === 'auto') {
+            this.reader.listen();
             return;
         }
-        const path = this.path;
-        if (!path) {
-            new Notice('Open or start reviewing a note to read aloud.');
+        const track = await this.resolveTrack(requested);
+        if (!track || track.notePath !== this.path) return;
+        if (!track.segments.length) {
+            new Notice('Nothing readable in this source yet.');
             return;
         }
+        const current = player.getSnapshot();
+        if (toggle && matchesTrack(track, current) && ['loading', 'playing', 'paused'].includes(current.status)) {
+            await player.togglePlayPause();
+            return;
+        }
+        this.closeFocus(false);
+        const source = track.sourceSurface;
+        if (source !== 'note' && requested !== 'auto') {
+            const view = source === 'visualize' ? 'board' : source === 'tutor' ? 'learn' : source;
+            if (!this.expanded || this.tab !== 'study' || this.currentStudyView() !== view) this.openTab('study', view);
+        }
+        await player.playSegments({ ...track, sourceMode: source });
+    }
 
-        const resolvedSource = this.resolveReadAloudSource(requestedSource, path);
+    // Capture only source data. In particular, never mount a panel or ask a runner for answers.
+    private capture(surface: AloudSegment['targetSurface'], path: string, selection?: Editor, fallback?: string): ReadingTrack | null {
         const title = path.split('/').pop()?.replace(/\.md$/i, '') || path;
-
-        if (resolvedSource === 'mindmap' || resolvedSource === 'visualize' || resolvedSource === 'summary') {
-            if (!this.expanded || this.tab !== 'study') {
-                this.tab = 'study';
-                this.setExpanded(true);
-            }
-            const workspaceView = resolvedSource === 'visualize' ? 'board' : resolvedSource;
-            this.panel?.setWorkspaceView(workspaceView);
-
-            const pack =
-                this.panel?.getVisualPack() ??
-                this.controller.planService.getPlan(path)?.visuals ??
-                null;
-            if (!pack) {
-                new Notice('Study material has not been generated for this note yet. Generate it first.');
-                return;
-            }
-
-            let segments: AloudSegment[];
-            if (resolvedSource === 'mindmap') {
-                segments = convertMindMapToAloudSegments(pack.mindMap);
-            } else if (resolvedSource === 'visualize') {
-                segments = convertVisualGalleryToAloudSegments(pack.visuals);
-            } else {
-                const pearlsOnly = this.panel?.isSummaryPearlsOnly() ?? false;
-                segments = convertSummaryToAloudSegments(pack.summary, { pearlsOnly });
-            }
-
-            await ttsService.playSegments({
-                title,
-                notePath: path,
-                sourceSurface: resolvedSource,
-                segments,
-                sourceMode: resolvedSource,
-            });
-            return;
+        if (surface === 'note') {
+            const editor = selection ?? this.findMarkdownView(path)?.editor;
+            const markdown = editor?.getValue() ?? fallback;
+            if (markdown === undefined) return null;
+            return buildNoteTrack({
+                title, notePath: path, markdown,
+                selectionFrom: editor?.posToOffset?.(editor.getCursor('from')),
+                selectionTo: editor?.posToOffset?.(editor.getCursor('to')),
+            }, this.getTtsService()!.getSettings().chunkType, !!selection);
         }
+        const pearls = surface === 'summary' && !!this.panel?.isSummaryPearlsOnly();
+        const sourceId = pearls ? 'summary-pearls' : surface;
+        const names = { summary: pearls ? 'Pearls' : 'Summary', visualize: 'Visualize', tutor: 'Tutor', mindmap: 'Mind map' };
+        const track: ReadingTrack = { title, notePath: path, sourceSurface: surface, sourceId, location: names[surface], segments: [] };
+        if (surface === 'tutor') {
+            track.segments = convertTutorTurnsToAloudSegments(this.panel?.getTutorTurns() ?? []);
+        } else {
+            const pack = this.panel?.getVisualPack() ?? this.controller.planService.getPlan(path)?.visuals;
+            if (pack) track.segments = surface === 'mindmap' ? convertMindMapToAloudSegments(pack.mindMap)
+                : surface === 'visualize' ? convertVisualGalleryToAloudSegments(pack.visuals)
+                : convertSummaryToAloudSegments(pack.summary, { pearlsOnly: pearls });
+        }
+        return track;
+    }
 
-        if (resolvedSource === 'tutor') {
-            if (!this.expanded || this.tab !== 'study') {
-                this.tab = 'study';
-                this.setExpanded(true);
+    private async resolveTrack(requested: TtsTargetSource, selection?: Editor): Promise<ReadingTrack | null> {
+        const path = this.path;
+        if (!path) return null;
+        const id = ++this.captureId;
+        const source = this.resolveReadAloudSource(requested, path);
+        let track = this.capture(source, path, selection);
+        if (!track) {
+            let markdown = await this.controller.readNote(path);
+            if (this.path !== path || this.captureId !== id) return null;
+            if (markdown === null) {
+                const file = this.plugin.app.vault.getAbstractFileByPath(path);
+                if (file instanceof TFile) markdown = await this.plugin.app.vault.cachedRead(file);
             }
-            this.panel?.setWorkspaceView('learn');
-            const turns = this.panel?.getTutorTurns() ?? [];
-            const segments = convertTutorTurnsToAloudSegments(turns);
-            if (segments.length === 0) {
-                new Notice('No Study tutor conversation yet for this note.');
-                return;
-            }
-            await ttsService.playSegments({
-                title,
-                notePath: path,
-                sourceSurface: 'tutor',
-                segments,
-                sourceMode: 'tutor',
-            });
-            return;
+            if (this.path !== path || this.captureId !== id) return null;
+            track = this.capture(source, path, selection, markdown ?? '');
         }
-
-        // Default / explicit 'note' target: inspect active MarkdownView for selection / cursor-to-end
-        const view = this.findMarkdownView(path);
-        const editor = view?.editor;
-        let markdown = editor?.getValue() ?? '';
-        let selectionFrom: number | undefined;
-        let selectionTo: number | undefined;
-
-        if (editor && typeof editor.posToOffset === 'function') {
-            selectionFrom = editor.posToOffset(editor.getCursor('from'));
-            selectionTo = editor.posToOffset(editor.getCursor('to'));
-        }
-        if (!markdown) {
-            const read = await this.controller.readNote(path);
-            if (read !== null) markdown = read;
-            else {
-                const file = this.plugin.app?.vault?.getAbstractFileByPath?.(path);
-                if (file instanceof TFile && this.plugin.app?.vault?.cachedRead) {
-                    markdown = await this.plugin.app.vault.cachedRead(file);
-                }
-            }
-        }
-        if (!markdown.trim()) {
-            new Notice('Note has no text to read aloud.');
-            return;
-        }
-
-        await ttsService.playNoteContent({
-            title,
-            notePath: path,
-            markdown,
-            selectionFrom,
-            selectionTo,
-        });
+        return this.path === path && this.captureId === id ? track : null;
     }
 
     private resolveReadAloudSource(
@@ -876,7 +920,7 @@ export class ReviewDock {
             snapshot.status === 'loading' ||
             snapshot.status === 'paused';
 
-        if (!isActive || !seg) {
+        if (!isActive || !seg || snapshot.notePath !== this.path) {
             this.editorHighlighter?.clear();
             this.panel?.highlightTtsSegment(null, false);
             return;
@@ -889,9 +933,6 @@ export class ReviewDock {
         }
 
         this.editorHighlighter?.clear();
-        if (snapshot.notePath && this.path && snapshot.notePath !== this.path) {
-            return;
-        }
         if (
             seg.targetSurface === 'mindmap' ||
             seg.targetSurface === 'visualize' ||
@@ -903,7 +944,7 @@ export class ReviewDock {
             // the Visualize tab they moved to. It marks its place only when its
             // own view is the one on screen.
             if (!this.expanded || this.tab !== 'study') return;
-            this.panel?.highlightTtsSegment(seg, snapshot.autoScroll);
+            this.panel?.highlightTtsSegment(seg, !this.reader && snapshot.autoScroll);
         }
     }
 
@@ -978,7 +1019,7 @@ export class ReviewDock {
         });
         this.runner.mount(panel);
         // A runner that is not the tab on screen answers nothing.
-        this.runner.setVisible(this.expanded && this.tab === 'mcq');
+        this.runner.setVisible(!this.reader && this.tab === 'mcq');
     }
 
     /** A sitting ended: score it, keep the record, then hand the grade over. */
@@ -1118,7 +1159,7 @@ export class ReviewDock {
         // The speaker shows "pause" only while it is reading the view on
         // screen; on any other view it offers to read that one instead.
         const listen = tts && path
-            ? { playing: this.listenPlaying && this.trackOnScreen(tts.getSnapshot()) }
+            ? { playing: this.listenPlaying && this.trackOnScreen(tts.getSnapshot()), focus: !!this.reader }
             : null;
         // No note under the bar: the card lane is still a sitting of its own,
         // and it is what the row after a finished queue offers.
@@ -1260,7 +1301,7 @@ export class ReviewDock {
         const dots = card.createDiv('sf-dock-scorecard-dots');
         for (const answer of summary.answers) {
             const dot = dots.createSpan(`sf-dock-scorecard-dot${answer.correct ? ' is-correct' : ' is-wrong'}`);
-            dot.setAttribute('title', `Question ${answer.questionIndex + 1}: ${answer.correct ? 'correct' : 'incorrect'}`);
+            dot.setAttribute('aria-description', `Question ${answer.questionIndex + 1}: ${answer.correct ? 'correct' : 'incorrect'}`);
         }
         const restart = card.createEl('button', { cls: 'sf-dock-scorecard-restart', text: 'Sit them again' });
         restart.setAttribute('type', 'button');

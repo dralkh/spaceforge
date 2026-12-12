@@ -102,6 +102,7 @@ await esbuild.build({
     'test/tts-providers-and-settings.test.ts',
     'test/tts-aloud-converters.test.ts',
     'test/tts-player-and-dock.test.ts',
+    'test/tts-media-buffer.test.ts',
     ],
     bundle: true,
     platform: 'node',
