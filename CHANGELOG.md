@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1
+
+### Export and import
+
+- **Importing an export keeps your study material.** Learn, Visualize, Mind map and Summary were in the exported file but were overwritten during import, so they had to be generated again on the second device. Calendar events were lost the same way. Export files you already have can be imported again.
+- **Exports are complete.** Deck review history and daily statistics are now included.
+
 ## 1.4.0
 
 ### Focus Reading

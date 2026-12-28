@@ -112,3 +112,37 @@ test('a legacy pre-workspace primary stays readable beside a newer backup', asyn
     assert.equal(recovered.pluginState.studyProgress['note.md'].totalSessions, 2);
     assert.equal(recovered.pluginState.studyProgress['note.md'].workspace, undefined);
 });
+
+test('importing an export keeps study material and questions on a device that had none', async () => {
+    const source = pluginHarness();
+    const plan = { notePath: 'note.md', objectives: [{ id: 'o1' }], visuals: { mindMap: {}, visuals: [], summary: { bullets: [] } } };
+    const event = { id: 'e1', title: 'Exam', date: 1 };
+    source.plugin.studyPlanService = { plans: { 'note.md': plan }, progress: { 'note.md': { updatedAt: 1 } }, sessions: { 'note.md': [{ id: 's1' }] } };
+    source.plugin.mcqService = { mcqSets: { 'note.md_1': { notePath: 'note.md' } }, mcqSessions: { 'note.md': [{ id: 'm1' }] } };
+    source.plugin.statsService = { reviewDayStats: {}, deckHistory: [{ cardId: 'c1', timestamp: 1 }] };
+    source.plugin.calendarEventService = { getAllEvents: () => [event] };
+    const exported = JSON.parse(JSON.stringify({ settings: source.plugin.settings, pluginState: source.plugin.snapshotPluginState() }));
+
+    const target = pluginHarness();
+    const events = new Map<string, unknown>();
+    Object.assign(target.plugin, {
+        statsService: {
+            reviewDayStats: {}, deckHistory: [],
+            applyLoadedState(state: { deckHistory: never[] }) { this.deckHistory = state.deckHistory; },
+        },
+        calendarEventService: {
+            initialize: (list: { id: string }[]) => list.forEach(entry => events.set(entry.id, entry)),
+            getAllEvents: () => [...events.values()],
+        },
+        reviewScheduleService: { schedules: {}, customNoteOrder: [], updateAlgorithmServicesForSettingsChange: () => undefined },
+        initializeMCQComponents: () => undefined,
+        reviewController: { updateTodayNotes: () => undefined },
+        getSidebarView: () => null,
+    });
+    assert.equal(await target.plugin.importPluginData(exported), true);
+
+    const saved = JSON.parse(target.files.get(target.dataPath)!).pluginState;
+    for (const key of ['studyPlans', 'studyProgress', 'studySessions', 'mcqSets', 'mcqSessions', 'deckHistory', 'calendarEvents']) {
+        assert.deepEqual(saved[key], exported.pluginState[key], key);
+    }
+});

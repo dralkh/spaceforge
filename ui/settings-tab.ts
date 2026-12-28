@@ -212,37 +212,9 @@ export class SpaceforgeSettingTab extends PluginSettingTab {
             // Export all data button
             const exportBtn = actionsContainer.createEl('button', { text: 'Export all data', cls: 'sf-btn sf-btn-primary' });
             exportBtn.addEventListener('click', () => {
-                // Construct the full plugin data for export
-                const pluginStateToExport = {
-                    schedules: this.plugin.reviewScheduleService.schedules,
-                    history: this.plugin.reviewHistoryService.history,
-                    reviewSessions: this.plugin.reviewSessionService.reviewSessions,
-                    mcqSets: this.plugin.mcqService.mcqSets,
-                    mcqSessions: this.plugin.mcqService.mcqSessions,
-                    customNoteOrder: this.plugin.reviewScheduleService.customNoteOrder,
-                    lastLinkAnalysisTimestamp: this.plugin.reviewScheduleService.lastLinkAnalysisTimestamp,
-                    version: this.plugin.manifest.version,
-                    pomodoroCurrentMode: this.plugin.pluginState.pomodoroCurrentMode,
-                    pomodoroTimeLeftInSeconds: this.plugin.pluginState.pomodoroTimeLeftInSeconds,
-                    pomodoroSessionsCompletedInCycle: this.plugin.pluginState.pomodoroSessionsCompletedInCycle,
-                    pomodoroIsRunning: this.plugin.pluginState.pomodoroIsRunning,
-                    pomodoroEndTimeMs: this.plugin.pluginState.pomodoroEndTimeMs ?? null, // Add the missing field
-                    pomodoroEstimatedTotalCycles: this.plugin.pluginState.pomodoroEstimatedTotalCycles ?? null,
-                    pomodoroEstimatedWorkSessions: this.plugin.pluginState.pomodoroEstimatedWorkSessions ?? null,
-                    pomodoroIsEstimationActive: this.plugin.pluginState.pomodoroIsEstimationActive ?? false,
-                    pomodoroUserHasModifiedSettings: this.plugin.pluginState.pomodoroUserHasModifiedSettings ?? false,
-                    pomodoroUserOverrideHours: this.plugin.pluginState.pomodoroUserOverrideHours ?? 0,
-                    pomodoroUserOverrideMinutes: this.plugin.pluginState.pomodoroUserOverrideMinutes ?? 0,
-                    pomodoroUserAddToEstimation: this.plugin.pluginState.pomodoroUserAddToEstimation ?? false,
-                    calendarEvents: this.plugin.pluginState.calendarEvents ?? {},
-                    studyPlans: this.plugin.studyPlanService?.plans ?? {},
-                    studyProgress: this.plugin.studyPlanService?.progress ?? {},
-                    studySessions: this.plugin.studyPlanService?.sessions ?? {},
-                };
-
                 const dataToExport: SpaceforgePluginData = {
                     settings: this.plugin.settings,
-                    pluginState: pluginStateToExport
+                    pluginState: this.plugin.snapshotPluginState()
                 };
                 const dataJson = JSON.stringify(dataToExport, null, 2);
                 const blob = new Blob([dataJson], { type: 'application/json' });
@@ -277,30 +249,9 @@ export class SpaceforgeSettingTab extends PluginSettingTab {
                                 throw new Error('Invalid data file format. Expected settings and pluginState properties.');
                             }
 
-                            // Apply imported settings, ensuring all defaults are present
-                            this.plugin.settings = { ...DEFAULT_SETTINGS, ...importedFullData.settings };
-
-                            // Apply imported plugin state, ensuring all defaults are present
-                            this.plugin.pluginState = { ...DEFAULT_PLUGIN_STATE_DATA, ...importedFullData.pluginState };
-
-                            // Repopulate services from the newly loaded pluginState
-                            this.plugin.reviewScheduleService.schedules = this.plugin.pluginState.schedules || {};
-                            this.plugin.reviewHistoryService.history = this.plugin.pluginState.history || [];
-                            this.plugin.reviewSessionService.reviewSessions = this.plugin.pluginState.reviewSessions || { sessions: {}, activeSessionId: null };
-                            this.plugin.mcqService.mcqSets = this.plugin.pluginState.mcqSets || {};
-                            this.plugin.mcqService.mcqSessions = this.plugin.pluginState.mcqSessions || {};
-                            this.plugin.reviewScheduleService.customNoteOrder = this.plugin.pluginState.customNoteOrder || [];
-                            this.plugin.reviewScheduleService.lastLinkAnalysisTimestamp = typeof this.plugin.pluginState.lastLinkAnalysisTimestamp === 'number' ? this.plugin.pluginState.lastLinkAnalysisTimestamp : null;
-
-                            // Pomodoro state update
-                            this.plugin.pomodoroService?.onSettingsChanged(); // To re-evaluate durations if they changed from settings
-                            this.plugin.pomodoroService?.reinitializeTimerFromState(); // To correctly start/stop timer based on imported state
-
-
-                            // Re-initialize MCQ components if settings related to them changed
-                            this.plugin.initializeMCQComponents();
-
-                            await this.plugin.savePluginData(); // Save the fully imported data
+                            if (!await this.plugin.importPluginData(importedFullData)) {
+                                throw new Error('The imported data could not be saved.');
+                            }
 
                             this.display(); // Refresh settings display
 

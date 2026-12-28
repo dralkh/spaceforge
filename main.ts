@@ -1230,6 +1230,75 @@ export default class SpaceforgePlugin extends Plugin {
     }
 
     /**
+     * Everything the services hold, as the data file and the export write it.
+     * One list for both, so neither can carry less than the other.
+     */
+    snapshotPluginState(): PluginStateData {
+        return {
+            schedules: this.reviewScheduleService.schedules || {},
+            history: this.reviewHistoryService.history || [],
+            reviewSessions: this.reviewSessionService.reviewSessions || { sessions: {}, activeSessionId: null },
+            mcqSets: this.mcqService.mcqSets || {},
+            mcqSessions: this.mcqService.mcqSessions || {},
+            studyPlans: this.studyPlanService.plans || {},
+            studyProgress: this.studyPlanService.progress || {},
+            studySessions: this.studyPlanService.sessions || {},
+            customNoteOrder: this.reviewScheduleService.customNoteOrder || [],
+            lastLinkAnalysisTimestamp: this.reviewScheduleService.lastLinkAnalysisTimestamp ?? null,
+            pomodoroCurrentMode: this.pluginState.pomodoroCurrentMode || DEFAULT_PLUGIN_STATE_DATA.pomodoroCurrentMode,
+            pomodoroTimeLeftInSeconds: this.pluginState.pomodoroTimeLeftInSeconds || DEFAULT_PLUGIN_STATE_DATA.pomodoroTimeLeftInSeconds,
+            pomodoroSessionsCompletedInCycle: this.pluginState.pomodoroSessionsCompletedInCycle || DEFAULT_PLUGIN_STATE_DATA.pomodoroSessionsCompletedInCycle,
+            pomodoroIsRunning: typeof this.pluginState.pomodoroIsRunning === 'boolean' ? this.pluginState.pomodoroIsRunning : DEFAULT_PLUGIN_STATE_DATA.pomodoroIsRunning,
+            pomodoroEndTimeMs: this.pluginState.pomodoroEndTimeMs ?? null, // Add the missing field
+            pomodoroEstimatedTotalCycles: this.pluginState.pomodoroEstimatedTotalCycles ?? DEFAULT_PLUGIN_STATE_DATA.pomodoroEstimatedTotalCycles,
+            pomodoroEstimatedWorkSessions: this.pluginState.pomodoroEstimatedWorkSessions ?? DEFAULT_PLUGIN_STATE_DATA.pomodoroEstimatedWorkSessions,
+            pomodoroIsEstimationActive: typeof this.pluginState.pomodoroIsEstimationActive === 'boolean' ? this.pluginState.pomodoroIsEstimationActive : DEFAULT_PLUGIN_STATE_DATA.pomodoroIsEstimationActive,
+            pomodoroUserHasModifiedSettings: typeof this.pluginState.pomodoroUserHasModifiedSettings === 'boolean' ? this.pluginState.pomodoroUserHasModifiedSettings : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserHasModifiedSettings,
+            pomodoroUserOverrideHours: typeof this.pluginState.pomodoroUserOverrideHours === 'number' ? this.pluginState.pomodoroUserOverrideHours : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserOverrideHours,
+            pomodoroUserOverrideMinutes: typeof this.pluginState.pomodoroUserOverrideMinutes === 'number' ? this.pluginState.pomodoroUserOverrideMinutes : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserOverrideMinutes,
+            pomodoroUserAddToEstimation: typeof this.pluginState.pomodoroUserAddToEstimation === 'boolean' ? this.pluginState.pomodoroUserAddToEstimation : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserAddToEstimation,
+            calendarEvents: this.calendarEventService ? Object.fromEntries(this.calendarEventService.getAllEvents().map(event => [event.id, event])) : {},
+            // The interrupted sitting. This object is rebuilt field by field
+            // on every save, so a field that is not named here is a field
+            // the save quietly deletes — which is exactly what happened to
+            // the run the reader was in the middle of.
+            noteRun: this.pluginState.noteRun ?? null,
+            deckSitting: this.pluginState.deckSitting ?? null,
+            // The statistics counters and the deck review log, likewise
+            // named here or the save would drop them.
+            reviewDayStats: this.statsService.reviewDayStats ?? {},
+            deckHistory: this.statsService.deckHistory ?? [],
+            version: this.manifest.version,
+        };
+    }
+
+    /**
+     * Replace this device's data with an exported file's, and save it.
+     *
+     * Every service has to take the imported state before the save: the save is
+     * rebuilt from the services, so one left holding this device's records
+     * would write them over the imported ones.
+     */
+    async importPluginData(data: SpaceforgePluginData): Promise<boolean> {
+        this.settings = { ...DEFAULT_SETTINGS, ...data.settings };
+        migrateSettings(this.settings);
+        setCliExtraPath(this.settings.cliExtraPath);
+        // A copy of the defaults: the services write into these containers.
+        this.pluginState = { ...structuredClone(DEFAULT_PLUGIN_STATE_DATA), ...data.pluginState };
+
+        this.applyLoadedState();
+        this.calendarEventService.initialize(Object.values(this.pluginState.calendarEvents ?? {}));
+        this.pomodoroService?.onSettingsChanged();
+        this.pomodoroService?.reinitializeTimerFromState();
+        this.initializeMCQComponents();
+
+        const saved = await this.savePluginData();
+        this.reviewController.updateTodayNotes(true);
+        void this.getSidebarView()?.refresh();
+        return saved;
+    }
+
+    /**
      * Save, at most one write at a time.
      *
      * Overlapping saves used to interleave two writers on one file, which is how a
@@ -1273,43 +1342,7 @@ export default class SpaceforgePlugin extends Plugin {
                 this.pluginState = { ...DEFAULT_PLUGIN_STATE_DATA };
             }
 
-            const currentPluginState: PluginStateData = {
-                schedules: this.reviewScheduleService.schedules || {},
-                history: this.reviewHistoryService.history || [],
-                reviewSessions: this.reviewSessionService.reviewSessions || { sessions: {}, activeSessionId: null },
-                mcqSets: this.mcqService.mcqSets || {},
-                mcqSessions: this.mcqService.mcqSessions || {},
-                studyPlans: this.studyPlanService.plans || {},
-                studyProgress: this.studyPlanService.progress || {},
-                studySessions: this.studyPlanService.sessions || {},
-                customNoteOrder: this.reviewScheduleService.customNoteOrder || [],
-                lastLinkAnalysisTimestamp: this.reviewScheduleService.lastLinkAnalysisTimestamp ?? null,
-                pomodoroCurrentMode: this.pluginState.pomodoroCurrentMode || DEFAULT_PLUGIN_STATE_DATA.pomodoroCurrentMode,
-                pomodoroTimeLeftInSeconds: this.pluginState.pomodoroTimeLeftInSeconds || DEFAULT_PLUGIN_STATE_DATA.pomodoroTimeLeftInSeconds,
-                pomodoroSessionsCompletedInCycle: this.pluginState.pomodoroSessionsCompletedInCycle || DEFAULT_PLUGIN_STATE_DATA.pomodoroSessionsCompletedInCycle,
-                pomodoroIsRunning: typeof this.pluginState.pomodoroIsRunning === 'boolean' ? this.pluginState.pomodoroIsRunning : DEFAULT_PLUGIN_STATE_DATA.pomodoroIsRunning,
-                pomodoroEndTimeMs: this.pluginState.pomodoroEndTimeMs ?? null, // Add the missing field
-                pomodoroEstimatedTotalCycles: this.pluginState.pomodoroEstimatedTotalCycles ?? DEFAULT_PLUGIN_STATE_DATA.pomodoroEstimatedTotalCycles,
-                pomodoroEstimatedWorkSessions: this.pluginState.pomodoroEstimatedWorkSessions ?? DEFAULT_PLUGIN_STATE_DATA.pomodoroEstimatedWorkSessions,
-                pomodoroIsEstimationActive: typeof this.pluginState.pomodoroIsEstimationActive === 'boolean' ? this.pluginState.pomodoroIsEstimationActive : DEFAULT_PLUGIN_STATE_DATA.pomodoroIsEstimationActive,
-                pomodoroUserHasModifiedSettings: typeof this.pluginState.pomodoroUserHasModifiedSettings === 'boolean' ? this.pluginState.pomodoroUserHasModifiedSettings : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserHasModifiedSettings,
-                pomodoroUserOverrideHours: typeof this.pluginState.pomodoroUserOverrideHours === 'number' ? this.pluginState.pomodoroUserOverrideHours : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserOverrideHours,
-                pomodoroUserOverrideMinutes: typeof this.pluginState.pomodoroUserOverrideMinutes === 'number' ? this.pluginState.pomodoroUserOverrideMinutes : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserOverrideMinutes,
-                pomodoroUserAddToEstimation: typeof this.pluginState.pomodoroUserAddToEstimation === 'boolean' ? this.pluginState.pomodoroUserAddToEstimation : DEFAULT_PLUGIN_STATE_DATA.pomodoroUserAddToEstimation,
-                calendarEvents: this.calendarEventService ? Object.fromEntries(this.calendarEventService.getAllEvents().map(event => [event.id, event])) : {},
-                // The interrupted sitting. This object is rebuilt field by field
-                // on every save, so a field that is not named here is a field
-                // the save quietly deletes — which is exactly what happened to
-                // the run the reader was in the middle of.
-                noteRun: this.pluginState.noteRun ?? null,
-                deckSitting: this.pluginState.deckSitting ?? null,
-                // The statistics counters and the deck review log, likewise
-                // named here or the save would drop them.
-                reviewDayStats: this.statsService.reviewDayStats ?? {},
-                deckHistory: this.statsService.deckHistory ?? [],
-                version: this.manifest.version,
-            };
-            this.pluginState = currentPluginState; // Update the live pluginState
+            this.pluginState = this.snapshotPluginState(); // Update the live pluginState
             const dataToSave: SpaceforgePluginData = {
                 settings: this.settings, // Use the already prepared this.settings
                 pluginState: this.pluginState,
